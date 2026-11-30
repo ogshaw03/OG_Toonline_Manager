@@ -357,7 +357,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン & GitHub ホットアップデート設定 ----
 # install.py が __version__ を before/after ダイアログとバージョン表示に使う。
 # 値を上げてから push すると「GitHub から更新」で previous → current が変わる。
-__version__ = "0.1.57"
+__version__ = "0.1.58"
 
 # 「GitHub から更新」の取得元（開発ブランチ。安定運用に移す際は main へ）
 _GITHUB_OWNER  = "ogshaw03"
@@ -5398,6 +5398,155 @@ class _OutlineTree(QtWidgets.QTreeWidget):
             self.ui.refresh_tree()                 # 空白等への無効ドロップは元の状態へ復元
 
 
+# v0.1.58: ライン一覧の高さ。一覧のすぐ下のつまみ（_ListResizeGrip）で変え、Maya の設定（optionVar）に
+# 覚えて次に開いたときも同じ高さにする（シーンには保存しない・Undo にも積まない）。
+LIST_HEIGHT_VAR = "OG_Toonline_listHeight"
+LIST_HEIGHT_DEF = 200      # 前の版と同じ高さ（約 8 行）
+LIST_HEIGHT_MIN = 100
+LIST_HEIGHT_MAX = 3000
+
+
+def _clamp_list_height(h):
+    return max(LIST_HEIGHT_MIN, min(LIST_HEIGHT_MAX, int(h)))
+
+
+def _saved_list_height():
+    try:
+        if cmds.optionVar(exists=LIST_HEIGHT_VAR):
+            return _clamp_list_height(cmds.optionVar(q=LIST_HEIGHT_VAR))
+    except Exception:
+        pass
+    return LIST_HEIGHT_DEF
+
+
+def _save_list_height(h):
+    try:
+        cmds.optionVar(intValue=(LIST_HEIGHT_VAR, _clamp_list_height(h)))
+    except Exception:
+        pass
+
+
+class _ListResizeGrip(QtWidgets.QWidget):
+    """一覧のすぐ下に置くつまみ。上下にドラッグで一覧の高さを変える。
+    ダブルクリックで、線の数に合わせる（ウィンドウに収まる高さまで）。"""
+    def __init__(self, tree, parent=None):
+        super(_ListResizeGrip, self).__init__(parent)
+        self._tree = tree
+        self._press_y = None
+        self._press_h = 0
+        self._hover = False
+        self.setFixedHeight(12)
+        self.setCursor(QtCore.Qt.SizeVerCursor)
+        self.setToolTip("上下にドラッグすると、一覧の高さを変えられます（次に開いたときも同じ高さ）。\n"
+                        "ダブルクリックで、線の数に合わせます（ウィンドウに収まる高さまで）。")
+
+    @staticmethod
+    def _global_y(e):
+        try:
+            return e.globalPosition().y()     # PySide6
+        except AttributeError:
+            return e.globalPos().y()          # PySide2
+
+    def set_list_height(self, h, save=True):
+        h = _clamp_list_height(h)
+        if self._tree.height() != h or self._tree.minimumHeight() != h:
+            self._tree.setFixedHeight(h)
+        if save:
+            _save_list_height(h)
+        return h
+
+    def fit_height(self):
+        """線の数（開いているグループの中身を含む）がちょうど入る高さ。ウィンドウに収まる高さまで。"""
+        tree = self._tree
+        rows_h = 0
+        row_h = 0
+        it = QtWidgets.QTreeWidgetItemIterator(tree)
+        while it.value():
+            item = it.value()
+            it += 1
+            if item.isHidden():
+                continue
+            par = item.parent()
+            shown = True
+            while par is not None:
+                if par.isHidden() or not par.isExpanded():
+                    shown = False
+                    break
+                par = par.parent()
+            if not shown:
+                continue
+            h = tree.visualItemRect(item).height()
+            if h > 0:
+                row_h = h
+            rows_h += h if h > 0 else (row_h or tree.fontMetrics().height() + 6)
+        # 行以外（見出し・枠・横のスクロールバー）は、一覧の高さと中身の表示領域の差で測る
+        want = rows_h + max(0, tree.height() - tree.viewport().height()) + 2
+        # 一覧より上にあるもの（作るセクションなど）を除いた、ウィンドウの見えている高さまで
+        area = None
+        w = self.parentWidget()
+        while w is not None:
+            if isinstance(w, QtWidgets.QScrollArea):
+                area = w
+                break
+            w = w.parentWidget()
+        if area is not None:
+            want = min(want, max(LIST_HEIGHT_DEF, area.viewport().height() - 24))
+        return _clamp_list_height(want)
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        active = self._hover or self._press_y is not None
+        if active:
+            p.fillRect(self.rect(), QtGui.QColor(58, 58, 58))
+        col = QtGui.QColor(165, 165, 165) if active else QtGui.QColor(105, 105, 105)
+        p.setPen(QtGui.QPen(col, 1))
+        cx = self.width() // 2
+        cy = self.height() // 2
+        p.drawLine(cx - 14, cy - 2, cx + 14, cy - 2)
+        p.drawLine(cx - 14, cy + 1, cx + 14, cy + 1)
+        p.end()
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super(_ListResizeGrip, self).enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super(_ListResizeGrip, self).leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() != QtCore.Qt.LeftButton:
+            return
+        self._press_y = self._global_y(e)
+        self._press_h = self._tree.height()
+        self.update()
+        e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._press_y is None:
+            return
+        self.set_list_height(self._press_h + int(round(self._global_y(e) - self._press_y)), save=False)
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self._press_y is None:
+            return
+        self._press_y = None
+        _save_list_height(self._tree.height())
+        self.update()
+        e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() != QtCore.Qt.LeftButton:
+            return
+        self._press_y = None
+        self.set_list_height(self.fit_height())
+        self.update()
+        e.accept()
+
+
 class ToonOutlineUI(QtWidgets.QDialog):
 
     def __init__(self, parent=None):
@@ -5904,10 +6053,13 @@ class ToonOutlineUI(QtWidgets.QDialog):
         # v0.1.25: 右クリックメニュー
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._on_tree_context_menu)
-        # v0.1.39: スクロール内にツリー。最小高さはそこそこ確保（200px）、
-        # スクロール内で自然にサイズされ、ウィンドウを縮めれば本体ごとスクロール。
-        self.tree.setMinimumHeight(200)
+        # v0.1.39: スクロール内にツリー。ウィンドウを縮めれば本体ごとスクロール。
+        # v0.1.58: 高さは一覧のすぐ下のつまみで変える（前は 200px 固定で、ウィンドウを大きくしても
+        # 一覧は伸びず、線が多いと一覧の中でスクロールが要った）。高さは Maya の設定に覚える。
+        self.tree.setFixedHeight(_saved_list_height())
         sec_adjust.add_widget(self.tree)
+        self.list_grip = _ListResizeGrip(self.tree)
+        sec_adjust.add_widget(self.list_grip)
         self.lbl_dd = QtWidgets.QLabel("※ グループへ D&D で移動。ダブルクリックで名前変更")
         self.lbl_dd.setStyleSheet("color:#888;")
         sec_adjust.add_widget(self.lbl_dd)
