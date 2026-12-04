@@ -15,7 +15,8 @@ inverted hull 方式（押し出し → 法線反転 → バックフェース�
     - グループの新規作成・ラインの移動・削除・再取得
 
 使い方:
-    Script Editor に貼り付けて実行、もしくは
+    install_OG_Toonline_Manager.py を Maya のビューポートにドラッグ＆ドロップしてインストールし、
+    シェルフの OG_TOONLINE ボタンで開く。スクリプトでは
         import OG_Toonline_Manager
         OG_Toonline_Manager.show()
 
@@ -354,19 +355,16 @@ _TITLE_CSS = (
 )
 WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起動の防止に使用）
 
-# ---- バージョン & GitHub ホットアップデート設定 ----
-# install.py が __version__ を before/after ダイアログとバージョン表示に使う。
-# 値を上げてから push すると「GitHub から更新」で previous → current が変わる。
-__version__ = "0.1.58"
+# ---- バージョン ----
+# v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
+# （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
+__version__ = "0.1.59"
 
-# 「GitHub から更新」の取得元（開発ブランチ。安定運用に移す際は main へ）
+_TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
+_PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
+_INSTALLER_FILE = "install_OG_Toonline_Manager.py"   # パッケージの隣に置くインストーラー（⋮ →「バージョン...」で開く）
 _GITHUB_OWNER  = "ogshaw03"
 _GITHUB_REPO   = "OG_Toonline_Manager"
-_GITHUB_BRANCH = "claude/repository-handoff-review-k54kwk"
-_PACKAGE       = "OG_Toonline_Manager"   # このファイル自身のモジュール名（installer の _MODULE と一致）
-_INSTALLER_FILE = "OG_Toonline_Manager_install.py"   # 更新時に再取得するインストーラのファイル名
-_GITHUB_API      = "https://api.github.com/repos/{0}/{1}".format(_GITHUB_OWNER, _GITHUB_REPO)
-_GITHUB_RAW_BASE = "https://raw.githubusercontent.com/{0}/{1}".format(_GITHUB_OWNER, _GITHUB_REPO)
 
 # v0.1.52: キャッシュ・ジョブはノードの UUID で引く（名前で引くと、リネームや短い名前/フルパスの
 # 違いで同じラインが別物扱いになり、曲率ジョブが二重に張られたり古いキャッシュを使ったりした）。
@@ -5707,7 +5705,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
         self.btn_menu.setObjectName("OG_Toonline_MenuBtn")
         self.btn_menu.setText(u"⋮")   # U+22EE vertical ellipsis
         self.btn_menu.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        self.btn_menu.setToolTip("メニュー（バージョン選択・情報など）")
+        self.btn_menu.setToolTip("メニュー（線の設定の保存・バージョンなど）")
         self.btn_menu.setFixedWidth(28)
         menu = QtWidgets.QMenu(self)
         # v0.1.53: 線の設定（太さ・曲率・色・見え方・ブラシ・紐づけ・レイヤーごとの上書き）の保存/読み込み
@@ -5719,14 +5717,12 @@ class ToonOutlineUI(QtWidgets.QDialog):
                            "（一覧で選んでいればその線だけ）。名前空間は無視します。")
         act_imp.triggered.connect(self.import_settings_dialog)
         menu.addSeparator()
-        act_ver = menu.addAction("バージョン選択…")
-        act_ver.setToolTip("GitHub Releases/開発ブランチ先端から任意バージョンに切替。Maya 再起動不要。")
-        act_ver.triggered.connect(open_version_dialog)
-        act_upd = menu.addAction("最新を取得")
-        act_upd.setToolTip("開発ブランチの先端を即座にインストール。")
-        act_upd.triggered.connect(update_from_github)
-        menu.addSeparator()
-        act_about = menu.addAction("バージョン情報…")
+        # v0.1.59: 「バージョン...」は最後から 2 番目、「OG_TOONLINE について」は最後（OG_Tools 共通）
+        act_ver = menu.addAction("バージョン...")
+        act_ver.setToolTip("「{0} のインストール」の画面を開きます。GitHub にあるバージョンから選んで入れ替えます"
+                           "（Maya の再起動は要りません）。".format(_TOOL))
+        act_ver.triggered.connect(open_versions)
+        act_about = menu.addAction("{0} について".format(_TOOL))
         act_about.triggered.connect(self._show_about)
         self.btn_menu.setMenu(menu)
         hrow.addWidget(self.btn_menu)
@@ -6767,17 +6763,15 @@ class ToonOutlineUI(QtWidgets.QDialog):
             pass
 
     def _show_about(self, *args):
-        """バージョン情報 ダイアログ（⋮ メニューから）。"""
+        """「OG_TOONLINE について」（⋮ メニューの最後）。"""
         try:
-            QtWidgets.QMessageBox.information(
-                self, "OG_Toonline_Manager",
-                "OG_Toonline_Manager v{0}\n\n"
-                "Maya 用の輪郭線生成ツール。\n"
-                "SCRN (GS シルエット) / フレネル (facing) / クリース (折れ目) を組み合わせて\n"
-                "Pencil+4 風の toon ラインを生成します。\n\n"
-                "取得元: {1}\n"
+            QtWidgets.QMessageBox.about(
+                self, "{0} について".format(_TOOL),
+                "{0} {1}\n\n"
+                "選んだメッシュに輪郭線（トゥーンライン）を作り、太さ・色・曲がりによる強弱を調整するツールです。\n"
+                "元のメッシュの変形や移動に付いてきて、値はアニメーションにできます。\n\n"
                 "GitHub: https://github.com/{2}/{3}".format(
-                    __version__, _GITHUB_BRANCH, _GITHUB_OWNER, _GITHUB_REPO))
+                    _TOOL, __version__, _GITHUB_OWNER, _GITHUB_REPO))
         except Exception:
             pass
 
@@ -10040,198 +10034,44 @@ _toon_win = None
 
 
 # --------------------------------------------------------------------------- #
-# GitHub ホットアップデート（maya-hot-update-patterns.md §1-7/§1-8/§1-9 準拠）
-#   ・SHA-pinned URL で CDN キャッシュ回避（§1-7）
-#   ・ドラッグ&ドロップに依存せず UI ボタンから更新（§1-8）
-#   ・evalDeferred 3 段でウィンドウ破棄→install→再オープン（§1-9）
-#   ※ 取得は Python3 の urllib.request 前提（Maya 2022+）。f-string は使わず
-#     本体を Py2 でも import 可能なまま保つ。
+# バージョンの切り替え（v0.1.59・OG_Tools 共通のリリースのしかた）
+#   ⋮ →「バージョン...」で、パッケージの隣の install_OG_Toonline_Manager.py を読み込み、
+#   ドロップしたときと同じ「OG_TOONLINE のインストール」の画面を開く。
+#   （前の「バージョン選択…」「最新を取得」＝開発ブランチの先端を scripts に上書きする方式は廃止）
 # --------------------------------------------------------------------------- #
 
-def _resolve_latest_sha():
-    """raw.githubusercontent.com はパスのみを cache key にするため、確実な
-    cache-buster は SHA-pinned URL のみ。API で対象ブランチの先頭 commit を取得。"""
-    import json
-    import random
-    import time
-    import urllib.request
-    salt = "{0:.6f}_{1}".format(time.time(), random.randint(0, 2 ** 32))
-    req = urllib.request.Request(
-        "{0}/branches/{1}?_={2}".format(_GITHUB_API, _GITHUB_BRANCH, salt),
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Cache-Control": "no-cache",
-            "User-Agent": "{0}-updater/{1}".format(_PACKAGE, salt),
-        },
-    )
+def _installer_path():
+    """パッケージの隣の install_OG_Toonline_Manager.py のパス（あるかどうかは見ない）。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, _INSTALLER_FILE).replace("\\", "/")
+
+
+def open_versions(*_args):
+    """⋮ →「バージョン...」。インストールでこのウィンドウを閉じて開き直すので、メニューの処理の中では開かず、
+    Maya の手が空いたときに開く。"""
     try:
-        resp = urllib.request.urlopen(req, timeout=30)
-        return json.loads(resp.read().decode("utf-8"))["commit"]["sha"]
-    except Exception as exc:
-        print("[{0}] SHA lookup failed ({1}); falling back to {2}".format(
-            _PACKAGE, exc, _GITHUB_BRANCH))
-        return _GITHUB_BRANCH
+        import maya.utils
+        maya.utils.executeDeferred(_open_versions_now)
+    except Exception:
+        _open_versions_now()
 
 
-def _fetch_releases():
-    """GitHub Releases API を叩いてリリース一覧を取得。
-    返り値: [{"tag","name","sha","body","prerelease","published_at","is_dev"}, ...]。
-    先頭に「開発ブランチ(dev)最新」仮想項目を1つ付ける(_GITHUB_BRANCH の HEAD)。
-    失敗したら最低限 dev 項目だけ入れて返す。"""
-    import json, random, time, urllib.request
-    out = []
-    # 1) dev ブランチ HEAD を仮想リリースとして追加
-    dev_sha = _resolve_latest_sha()
-    out.append({
-        "tag": "dev",
-        "name": "開発ブランチ最新 ({0})".format(_GITHUB_BRANCH),
-        "sha": dev_sha,
-        "body": "ブランチ {0} の先端commit。チームメンバー向けの安定版ではない。".format(_GITHUB_BRANCH),
-        "prerelease": True, "published_at": "", "is_dev": True,
-    })
-    # 2) リリース一覧(published のみ)
-    try:
-        salt = "{0:.6f}_{1}".format(time.time(), random.randint(0, 2 ** 32))
-        req = urllib.request.Request(
-            "{0}/releases?per_page=50&_={1}".format(_GITHUB_API, salt),
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Cache-Control": "no-cache",
-                "User-Agent": "{0}-updater/{1}".format(_PACKAGE, salt),
-            })
-        resp = urllib.request.urlopen(req, timeout=30)
-        data = json.loads(resp.read().decode("utf-8"))
-        for r in data:
-            if r.get("draft"):
-                continue
-            tag = r.get("tag_name") or ""
-            if not tag:
-                continue
-            # tag の SHA を得るには別クエリ必要だが、raw URL には tag 名を直接使える
-            # ので sha フィールドには tag をそのまま入れる(raw.githubusercontent は
-            # ref として tag を解決してくれる)。
-            out.append({
-                "tag": tag,
-                "name": r.get("name") or tag,
-                "sha": tag,
-                "body": r.get("body") or "",
-                "prerelease": bool(r.get("prerelease")),
-                "published_at": r.get("published_at") or "",
-                "is_dev": False,
-            })
-    except Exception as exc:
-        print("[{0}] fetch releases failed: {1}".format(_PACKAGE, exc))
-    return out
-
-
-class _VersionDialog(QtWidgets.QDialog):
-    """GitHub Releases を一覧表示し、任意のバージョンをインストールするダイアログ。"""
-    def __init__(self, parent=None):
-        super(_VersionDialog, self).__init__(parent)
-        self.setWindowTitle("バージョン選択 — OG_Toonline_Manager")
-        self.setMinimumSize(640, 460)
-        self.selected_sha = None
-        self.selected_tag = None
-
-        lay = QtWidgets.QVBoxLayout(self)
-        info = QtWidgets.QLabel(
-            "現在のバージョン: v{0}\n"
-            "GitHub Releases からインストールするバージョンを選んでください。\n"
-            "'開発ブランチ最新' は dev の HEAD (不安定の可能性あり)。"
-            .format(__version__))
-        info.setStyleSheet("color:#888;")
-        lay.addWidget(info)
-
-        self.list = QtWidgets.QListWidget()
-        self.list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self.list.itemSelectionChanged.connect(self._on_sel)
-        lay.addWidget(self.list, 1)
-
-        self.body = QtWidgets.QTextEdit()
-        self.body.setReadOnly(True)
-        self.body.setMaximumHeight(140)
-        lay.addWidget(self.body)
-
-        brow = QtWidgets.QHBoxLayout()
-        self.btn_refresh = QtWidgets.QPushButton("再取得")
-        self.btn_refresh.clicked.connect(self._reload)
-        brow.addWidget(self.btn_refresh)
-        brow.addStretch(1)
-        self.btn_cancel = QtWidgets.QPushButton("キャンセル")
-        self.btn_cancel.clicked.connect(self.reject)
-        brow.addWidget(self.btn_cancel)
-        self.btn_install = QtWidgets.QPushButton("この版をインストール")
-        self.btn_install.setEnabled(False)
-        self.btn_install.clicked.connect(self._accept)
-        brow.addWidget(self.btn_install)
-        lay.addLayout(brow)
-
-        self._releases = []
-        self._reload()
-
-    def _reload(self):
-        self.list.clear()
-        self.body.setPlainText("取得中...")
-        QtWidgets.QApplication.processEvents()
-        try:
-            self._releases = _fetch_releases()
-        except Exception as e:
-            self._releases = []
-            self.body.setPlainText("取得失敗: {0}".format(e))
-            return
-        for r in self._releases:
-            label = r["name"]
-            if r["is_dev"]:
-                label = "[dev] " + label
-            elif r["prerelease"]:
-                label = "[pre] " + label
-            if r.get("published_at"):
-                label += "    " + r["published_at"][:10]
-            label += "    (ref: {0})".format(r["sha"][:8] if r["is_dev"] else r["tag"])
-            self.list.addItem(label)
-        if self._releases:
-            self.list.setCurrentRow(0)
-        self.body.setPlainText("" if self._releases else "リリースが取得できませんでした。")
-
-    def _on_sel(self):
-        row = self.list.currentRow()
-        if row < 0 or row >= len(self._releases):
-            self.btn_install.setEnabled(False)
-            self.body.setPlainText("")
-            return
-        r = self._releases[row]
-        self.selected_sha = r["sha"]
-        self.selected_tag = r["tag"]
-        self.btn_install.setEnabled(True)
-        self.body.setPlainText(r.get("body") or "(リリースノートなし)")
-
-    def _accept(self):
-        self.accept()
-
-
-def open_version_dialog(*_args):
-    """UI ボタンのコールバック: バージョン選択ダイアログを表示 → 選択バージョンをインストール。"""
-    try:
-        parent = None
-        for w in _top_level_widgets():
-            if w.objectName() == WINDOW_OBJ:
-                parent = w; break
-        dlg = _VersionDialog(parent=parent)
-        if dlg.exec_() != QtWidgets.QDialog.Accepted:
-            return
-        sha = dlg.selected_sha or _GITHUB_BRANCH
-        tag = dlg.selected_tag or ""
-    except Exception as e:
-        try: cmds.confirmDialog(title="バージョン選択失敗", message=str(e), button=["OK"])
-        except Exception: pass
+def _open_versions_now():
+    path = _installer_path()
+    if not os.path.isfile(path):
+        QtWidgets.QMessageBox.warning(_maya_main(), _TOOL, "インストーラーが見つかりません: {0}".format(path))
         return
-    # 実行は次の Maya idle に defer (ウィンドウ破棄→install→再オープン)
-    cmds.evalDeferred(lambda: _run_update(sha_override=sha, tag_label=tag), lowestPriority=True)
-
-
-def update_from_github(*_args):
-    """後方互換の入り口: 開発ブランチ最新をそのまま適用(旧 UI/シェルフボタン用)。"""
-    cmds.evalDeferred(_run_update, lowestPriority=True)
+    try:
+        import importlib.util   # Python 3 だけ（この関数を呼んだときだけ読む）
+        spec = importlib.util.spec_from_file_location("install_" + _PACKAGE, path)
+        inst = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inst)
+        inst.show_dialog()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        QtWidgets.QMessageBox.warning(_maya_main(), _TOOL,
+                                      "バージョンの切り替えの画面を開けませんでした:\n{0}".format(exc))
 
 
 def _close_tool_windows():
@@ -10251,94 +10091,6 @@ def _close_tool_windows():
     except Exception:
         pass
     _kill_scene_jobs()
-
-
-def _run_update(sha_override=None, tag_label=""):
-    """SHA/tag-pinned でインストーラを取得 → 自ウィンドウを閉じて exec → 再オープンを defer。
-    sha_override が指定されれば tag(リリース)またはブランチ名/SHA を直接使う。
-    OG_TOONLINE_MANAGER_REF 環境変数経由で install.py にも伝播する。"""
-    import os
-    import sys
-    import traceback
-    import urllib.request
-    sha = sha_override if sha_override else _resolve_latest_sha()
-    # install.py 側に ref を env var で渡す(リリース tag の場合もモジュール本体の
-    # 取得先が揃うようにする)
-    try:
-        os.environ["OG_TOONLINE_MANAGER_REF"] = str(sha)
-    except Exception:
-        pass
-    url = "{0}/{1}/{2}".format(_GITHUB_RAW_BASE, sha, _INSTALLER_FILE)
-    label = tag_label or sha
-    print("[{0}] update: fetching {1} ({2})".format(_PACKAGE, url, label))
-    try:
-        req = urllib.request.Request(url, headers={
-            "Cache-Control": "no-cache",
-            "User-Agent": "{0}-updater/{1}".format(_PACKAGE, sha[:10]),
-        })
-        source = urllib.request.urlopen(req, timeout=30).read()
-    except Exception as exc:
-        traceback.print_exc()
-        try:
-            cmds.confirmDialog(title="Update failed",
-                               message="{0} の取得に失敗しました:\n{1}".format(_INSTALLER_FILE, exc),
-                               button=["OK"])
-        except Exception:
-            pass
-        return
-
-    _close_tool_windows()
-
-    ns = {"__name__": "install", "__file__": "<github>"}
-    try:
-        try:
-            exec(compile(source, _INSTALLER_FILE + " (from GitHub)", "exec"), ns)
-        finally:
-            # v0.1.52: インストーラは exec の中で読み終えるので、ここで消す。残すと同じ Maya で
-            # もう一度「GitHub から更新」したとき、新しい版ではなく前回と同じ版を入れていた。
-            os.environ.pop("OG_TOONLINE_MANAGER_REF", None)
-    except Exception as exc:
-        traceback.print_exc()
-        try:
-            cmds.confirmDialog(
-                title="Update failed",
-                message=("{0} 実行でエラー:\n{1}: {2}\n\n"
-                         "詳細は Script Editor を確認してください。").format(
-                             _INSTALLER_FILE, type(exc).__name__, exc),
-                button=["OK"])
-        except Exception:
-            pass
-        return
-
-    # 自分自身を sys.modules から落とし、次の import でディスクの最新を読ませる（§1-6）
-    for m in [k for k in list(sys.modules) if k == _PACKAGE]:
-        sys.modules.pop(m, None)
-
-    # install() の confirmDialog が閉じ切ってから再オープン（§1-9）
-    cmds.evalDeferred(_reopen_after_update, lowestPriority=True)
-
-
-def _reopen_after_update():
-    """更新後、ディスクの最新モジュールを fresh import して show()。"""
-    import importlib
-    import sys
-    import traceback
-    try:
-        if _PACKAGE in sys.modules:
-            importlib.reload(sys.modules[_PACKAGE])
-        mod = importlib.import_module(_PACKAGE)
-        mod.show()
-    except Exception as exc:
-        traceback.print_exc()
-        try:
-            cmds.confirmDialog(
-                title="Reopen failed",
-                message=("更新は完了しましたが、ウィンドウの再オープンに失敗しました:\n"
-                         "{0}: {1}\n\nシェルフボタンから開き直してください。").format(
-                             type(exc).__name__, exc),
-                button=["OK"])
-        except Exception:
-            pass
 
 
 # --------------------------------------------------------------------------- #

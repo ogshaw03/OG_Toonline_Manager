@@ -1,49 +1,67 @@
-# OG Toonline Manager
+# OG_TOONLINE — Maya の輪郭線（トゥーンライン）ツール（v0.1.59）
 
-Maya 用の輪郭線（トゥーンアウトライン）生成・管理ツールです。
+Maya 用の輪郭線（トゥーンアウトライン）生成・管理ツールです（パッケージ名 `OG_Toonline_Manager`）。
 輪郭線を**実ジオメトリ**で作るので、ビューポートでも各種レンダラー（Arnold / V-Ray / Redshift 等）でも同じ見た目で出ます。
 元メッシュの**変形・移動に自動追従**し、太さ・色・曲率を **UI でライブ調整**＆**アニメーション**できます。
 
 ## 動作環境
 
-Autodesk Maya（PySide6 / PySide2 両対応 ／ 2025 含む）
+Autodesk Maya 2022 以降（PySide6 / PySide2 両対応）。スクリーン輪郭などは ビューポート 2.0（DirectX 11）で使います。
 
-## インストール（かんたん・推奨）
+## インストールと起動
 
-`OG_Toonline_Manager_install.py` を Maya のビューポートに**ドラッグ&ドロップ**するだけ。
+### インストール（バージョンを選ぶ）
 
-1. `OG_Toonline_Manager_install.py` をダウンロード（GitHub の raw URL をブラウザ保存）
-2. Maya のビューポートにドラッグ → セットアップ完了ダイアログ
-3. シェルフに **`OGToon`** ボタンが追加される（**左クリックで起動**）
+1. `install_OG_Toonline_Manager.py` を、Maya のビューポートにドラッグ＆ドロップします。
+   GitHub（https://github.com/ogshaw03/OG_Toonline_Manager）のいちばん上にあるものでも、各バージョンのフォルダの中のものでも同じです。
+2. **OG_TOONLINE のインストール** の画面が出ます。GitHub にあるバージョンの一覧（新しい順）から選んで **インストール** を押します。
+   古いバージョンも選べます。下の欄に、そのバージョンの変更点が出ます。
+   * 選んだバージョンは `<ユーザーの Maya フォルダ>/OG_Toonline_Manager/versions/v<バージョン>/` にダウンロードします（一度落としたものは使い回します）。
+   * 一覧の **（このファイルのフォルダ）** を選ぶと、ダウンロードせずに、ドロップしたファイルの隣の `OG_Toonline_Manager` フォルダをそのまま使います。
+3. 次のことが自動で行われます。
+   * Maya のモジュールファイル `<ユーザーの Maya フォルダ>/modules/OG_Toonline_Manager.mod` を作ります。
+     これで、Maya を再起動しても OG_TOONLINE を読み込めます。
+   * 今開いているシェルフに **OG_TOONLINE** ボタンを追加します。
+   * Maya の起動時に隠れ線の準備をする数行を `userSetup.py` に書き足します（ウィンドウは開きません）。
+     初めて書き足したときは、次に Maya を起動するときに `userSetup.py` の変更を確かめる画面（Secure UserSetup Checksum
+     verification）が出ることがあります。読み込みを許可してください（前の入れ方で同じ数行が入っていれば、書き換えないので出ません）。
+   * 前の入れ方（`OG_Toonline_Manager_install.py`）で入れていたときは、シェルフの **OGToon** ボタンを外し、
+     scripts フォルダの `OG_Toonline_Manager.py` を `OG_Toonline_Manager.py.old` に名前を変えます。
+   * 開いていた OG_TOONLINE を閉じて、選んだバージョンで開きます。Maya の再起動はいりません。
+4. 次からは、シェルフのボタンで開きます。
 
-Maya の再起動は不要です。**Maya 2022 以降（Python 3）** が対象です。
+**ほかのバージョンへの切り替え**：OG_TOONLINE の右上の **⋮** → **バージョン...** で、同じ画面が開きます。
+バージョンを選んで **インストール** を押してください。
+画面の **アンインストール** では、モジュールファイルとシェルフのボタン（と userSetup.py に書き足した数行）を削除します（ダウンロードしたファイルは残します）。
 
-## アップデート（Maya 再起動なし）
+**前の入れ方から**：前の版の ⋮ →「最新を取得」や、OGToon ボタンの右クリック →「Update from GitHub」でも、新しい入れ方に切り替わります。
 
-GitHub に新しい版が出たら、次のどちらかで最新版に更新できます。
+### スクリプトで起動する
 
-- ツール UI 下部の **「GitHub から更新」** ボタン
-- シェルフ **`OGToon`** ボタンを**右クリック → Update from GitHub**
-
-更新後はウィンドウが自動で開き直り、タイトル/フッターのバージョン表示が変わります。
-
-## 手動で起動する場合
-
-`OG_Toonline_Manager.py` を Maya の `scripts` フォルダに置き、スクリプトエディタ（Python）で実行します。
+Script Editor（Python）で次を実行しても起動できます（パスは `OG_Toonline_Manager` フォルダがあるフォルダ）。
 
 ```python
+import sys
+if r"<OG_Toonline_Manager フォルダがあるフォルダ>" not in sys.path:
+    sys.path.append(r"<OG_Toonline_Manager フォルダがあるフォルダ>")
 import OG_Toonline_Manager
 OG_Toonline_Manager.show()
 ```
 
-シェルフボタンに登録すると便利です。
+<!-- >>> dev only -->
+### 開発版（開発用のフォルダから）
 
-英語UI版（機能は同じ・同じシーンノードを操作）は `OG_Toonline_Manager_EN.py` を使います。
+1. 最初に一度、開発用のフォルダの `install_OG_Toonline_Manager.py` をドロップし、
+   「v<版>（このファイルのフォルダ・開発用・…）」を選んで **インストール** します。モジュールファイルが開発用のフォルダを指すので、
+   Maya を再起動しても開発版が読み込まれます。
+2. コードを直したら、シェルフの **OG_TOONLINE** ボタンを右クリック →「読み込み直して起動」（Maya の再起動はいりません）。
+   インストーラー自身・シェルフのボタンを変えたときは、もう一度ドロップしてインストールし直します。
+3. リリース版に戻すときは、⋮ →「バージョン...」で GitHub の版を選びます。
+4. リリースは `py -3 make_release.py` で `release/v<版>/` を作り、GitHub の main に上げます（CLAUDE.md の「配布」）。
 
-```python
-import OG_Toonline_Manager_EN
-OG_Toonline_Manager_EN.show()
-```
+英語UI版（機能は同じ・同じシーンノードを操作・古い版のまま）は、開発用のフォルダの `OG_Toonline_Manager_EN.py` です
+（リリースには入れていません）。
+<!-- <<< dev only -->
 
 ## 使い方
 
@@ -116,9 +134,10 @@ OG_Toonline_Manager_EN.show()
 太さ・全体倍率・グループ倍率が 0 になっていないか確認してください。
 別シーンを開いた後は **「再取得」** を押すと操作できます。
 
+<!-- >>> dev only -->
 ---
 
-## 関連ツール: Follow Face Patch
+## 関連ツール: Follow Face Patch（開発用のフォルダ・リリースには入れていない）
 
 選択したポリゴンフェースを複製し、元メッシュの変形・移動に追従する独立メッシュ
 （パッチ）を作るツールです（`Follow_Face_Patch.py`）。Maya の押し出しなどと同じく、
@@ -132,3 +151,4 @@ Follow_Face_Patch.show()
 フェースを選択して「選択フェースを複製して追従パッチを作成」を押すと、選択フェースだけの
 パッチが元メッシュに追従します。オフセットは UI スライダー、または各パッチの
 `followOffset` 属性で調整します。
+<!-- <<< dev only -->

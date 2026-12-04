@@ -9,35 +9,37 @@
 - **`main` への直接プッシュは、ユーザーから明示的な指示があった場合のみ** 行う。
   指示がなければ main には触れない。
 
-## 配布・ホットアップデート（`OG_Toonline_Manager_install.py`）
+## 配布・バージョン（v0.1.59〜・OG_Tools 共通のリリースのしかた）
 
-`maya-hot-update-patterns.md` 準拠の「OG_Toonline_Manager_install.py ドラッグ&ドロップ＋UIボタンで
-GitHub 最新版へ更新（Maya 再起動不要）」運用。**単一ファイルツール**構成。
-
-- **配布物**: `OG_Toonline_Manager_install.py` の raw URL のみ。ユーザーはブラウザ保存 → Maya ビューポートに
-  ドラッグ。以降は UI フッター「GitHub から更新」または シェルフボタン右クリック → Update。
-- **取得元ブランチ**: 現在は開発ブランチ `claude/repository-handoff-review-k54kwk`
-  （`OG_Toonline_Manager_install.py` の `_GITHUB_BRANCH` と `OG_Toonline_Manager.py` の `_GITHUB_BRANCH` の
-  **2箇所を必ず一致**させる）。安定運用に移すときは両方を `main` に変え、main へマージする。
-- **OG_Toonline_Manager_install.py**（`_MODULE="OG_Toonline_Manager"` / `_SHELF_BUTTON_LABEL="OGToon"`）:
-  SHA-pinned raw URL で取得（§1-7 CDN キャッシュ回避）・atomic write（§1-4）・
-  `__pycache__` 掃除（§1-5）・`sys.modules` flush（§1-6）・シェルフボタン（左=起動/右=Update, §1-8）。
-  ローカル反復は環境変数 `OG_TOONLINE_MANAGER_USE_LOCAL=1`。**Py3(Maya2022+)前提**（f-string使用）。
-  - **シェルフアイコン**: `_ICON_FILE`（`icon_OG_Toonline_Manager.png`）も同じ SHA で取得し
-    `internalVar(userBitmapsDir=True)` に置いて `shelfButton.image` に絶対パス指定
-    （`_source_bytes`/`_fetch_icon`/`_add_shelf_button(icon_path)`）。取得失敗時は `pythonFamily.png`
-    ＋オーバーレイラベルにフォールバック（非致命）。アイコンを差し替えるなら repo ルートの
-    同名 PNG を置き換えるだけ。モジュール本体とアイコンの**2ファイル**を取得する（§1-10 の対象が増えた点に注意）。
-- **本体側の更新フロー**（`OG_Toonline_Manager.py`）: `__version__`（インストーラが正規表現で読む・
-  上げてから push すると previous→current が変わる）、`update_from_github`/`_run_update`/
-  `_reopen_after_update`（evalDeferred 3段, §1-9）、フッターの「GitHub から更新」ボタン。
-  **本体は Py2 でも import 可能なまま保つため f-string 禁止（`.format()` を使う）**。urllib.request は
-  関数内 import なので Py2 では更新ボタン実行時のみ失敗（import 自体は通る）。
-- **重要（§1-10）**: 将来 `.py` を複数ファイルに分割したら、インストーラを単一DLから
-  ファイル一覧DL（`_REMOTE_FILES` タプル）に拡張し、**新規 .py は必ず同じ commit で追記**する。
-  現状は単一ファイルなので `_REMOTE_FILES` は無い。
-- **§8 拡張（バージョンロールバック/新版通知/Changelog 等）はユーザーが明示的に希望しない限り
-  実装しない**（doc §8 のルール）。
+**正本はスキル `tool-release` の `TOOL_RELEASE_SPEC.md`**（`C:\Users\ogush\.claude\skills\tool-release\`）。
+置き換え: `<TOOL>`=`OG_TOONLINE`、`<pkg>`=`OG_Toonline_Manager`（仕様は小文字だが、既存のシーン・userSetup.py・
+シェルフが `import OG_Toonline_Manager` なので import 名をそのまま使う）、`<repo>`=`ogshaw03/OG_Toonline_Manager`、
+`<dev>`=`E:\OG_Tools\OG_Toonline_Manager`（このリポジトリのチェックアウト。worktree はいずれ消えるので指さない）。
+- **本体はパッケージ** `OG_Toonline_Manager/__init__.py`（中身は前の単一ファイルそのまま）。`__version__` はここだけ。
+  アイコン `OG_Toonline_Manager/icons/OG_Toonline_Manager.png`。`OG_Toonline_Manager/tests/` があると開発版
+  （リリースには入れない）。README の 1 行目「# OG_TOONLINE — …（v<ver>）」、CHANGELOG.md の `## v<ver>` も合わせる。
+- **インストーラー** `install_OG_Toonline_Manager.py`（SIMFLOW の install_simflow.py が基。Python 3＝Maya 2022+。
+  PySide6→PySide2 の順に読む）: ドロップで「OG_TOONLINE のインストール」、ツールの ⋮ →「バージョン...」
+  （`open_versions` → executeDeferred → パッケージの隣のインストーラーを importlib で読んで `show_dialog()`）も同じ画面。
+  `<userAppDir>/modules/OG_Toonline_Manager.mod`・シェルフのボタン 1 つ（docTag `OG_TOONLINE`）・userSetup.py の
+  起動時ブロック（`boot()`、前の版と同じ目印で置き換え）。前の入れ方の片付け（`_retire_old_install`: scripts の
+  `OG_Toonline_Manager.py` を `.old` に、シェルフの「OGToon」ボタンを削除）。開発版だけ右クリック「読み込み直して起動」
+  （`# >>> dev only` 〜 `# <<< dev only` の中）。パネルを閉じるのは `_close_tool_windows()`（QDialog。workspaceControl ではない）。
+- **橋渡し** `OG_Toonline_Manager_install.py`（前のインストーラーの名前のまま残す）: 前の版の ⋮ →「最新を取得」「バージョン選択…」・
+  「OGToon」の右クリック「Update from GitHub」は、開発ブランチの先端のこのファイルを `__file__="<github>"` で exec する。
+  橋渡しは同じコミットのインストーラーとパッケージ（tests 以外）を `<userAppDir>/OG_Toonline_Manager/versions/dev-<sha7>/`
+  に落として新しいインストーラーで入れる（前の版の「最新を取得」は環境変数 OG_TOONLINE_MANAGER_REF を付けて呼び、
+  あとで自分で開き直すので、そのときは開かない）。ドロップされたときは隣の新しいインストーラーの画面を開く。
+  **開発ブランチから消さない**（前の版の利用者の更新の入口）。開発ブランチの名前を変えるなら `_DEV_BRANCH` も変える。
+- **リリース**（利用者が「リリースして」と言ったときだけ）: 版を上げる → CHANGELOG → `py -3 make_release.py`
+  （このマシンの `python` は Store のスタブ。`release/` は .gitignore）→ maya-verify → GitHub の main に `v<ver>/` と
+  `install_OG_Toonline_Manager.py` を置いて tag・リリースのページ（仕様 7 章）。**main への push は利用者の指示があるときだけ**。
+  インストーラーの一覧は main のルートの `v<数字>` フォルダ。
+- **開発版の更新**: `<dev>` を最新にしてから `<dev>\install_OG_Toonline_Manager.py` をドロップ →「（このファイルのフォルダ・
+  開発用）」でインストール。以後はシェルフの右クリック「読み込み直して起動」。
+- 前の方式（SHA 固定の raw URL で scripts へ単一ファイルを上書き・`_GITHUB_BRANCH` を 2 か所そろえる・
+  `update_from_github`/`_run_update`/`_VersionDialog`）は v0.1.59 で廃止。`maya-hot-update-patterns.md` は経緯の資料として残す。
+- **§8 拡張（新版通知など）はユーザーが明示的に希望しない限り実装しない**。
 
 ## プロジェクト概要
 
@@ -46,7 +48,7 @@ Maya 用の輪郭線生成ツール「OG Toonline Manager」。
 だけで再現する。inverted hull 方式（押し出し → 法線反転 → バックフェースカリング）で、
 元メッシュの変形に自動追従し、PySide6/PySide2 UI で太さ・色をライブ調整できる。
 
-- 実装本体: `OG_Toonline_Manager.py`
+- 実装本体: `OG_Toonline_Manager/__init__.py`（v0.1.58 までは `OG_Toonline_Manager.py`）
 - 設計・残課題・ハマりどころ: 本ファイル（CLAUDE.md）に集約。
 
 ### 実装上の最重要ポイント（原点バグ対策）
