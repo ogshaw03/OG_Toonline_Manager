@@ -358,7 +358,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.60"
+__version__ = "0.1.61"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -1496,6 +1496,95 @@ def _mesh_transforms_under(nodes):
             seen.add(par[0])
             out.append(par[0])
     return out
+
+
+def _hidden_below(node, top):
+    """node（フルパス）から top の手前までのどれかが非表示か（visibility / lodVisibility /
+    表示レイヤー等の overrideVisibility）。top 自身とその上は見ない（選んだグループが隠れていても数えない）。"""
+    cur = node
+    while cur and cur != top:
+        try:
+            if not cmds.getAttr(cur + ".visibility") or not cmds.getAttr(cur + ".lodVisibility"):
+                return True
+            if cmds.getAttr(cur + ".overrideEnabled") and not cmds.getAttr(cur + ".overrideVisibility"):
+                return True
+        except Exception:
+            pass
+        par = cmds.listRelatives(cur, parent=True, f=True) or []
+        cur = par[0] if par else None
+    return False
+
+
+def _line_kinds_by_source():
+    """元メッシュ（フルパス）→ そのメッシュから作った線の種類（_line_kind）の集合。
+    このシーンの線もリファレンスしたアセットの線も見る。"""
+    out = {}
+    for t in cmds.ls(type="transform", long=True) or []:
+        if not _attr_exists(t, TAG):
+            continue
+        src = _line_source_mesh(t)
+        if src:
+            out.setdefault(src, set()).add(_line_kind(t))
+    return out
+
+
+def _meshes_for_generate(sel, kind):
+    """v0.1.61: 線を作る対象のメッシュ transform（フルパス）。
+    メッシュを選んだときはそのメッシュ。グループ（自分のメッシュを持たない transform。ジョイントも）を選んだときは
+    その中のメッシュを全部集める。ただし中で非表示の物と、kind の線がもうあるメッシュは飛ばす
+    （グループを選び直して生成したとき、前に作った線が二重にならないように）。
+    線そのもの・ツールのグループ（ROOT）の下の物は対象にしない。
+    返り値: (meshes, from_group, 飛ばした非表示の数, 飛ばした線ありの数)"""
+    meshes = []
+    seen = set()
+    from_group = False
+    n_hidden = 0
+    n_have = 0
+    have = None
+    for obj in sel or []:
+        if not cmds.objExists(obj) or _root_of(obj):
+            continue
+        own = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True) or []
+        if own:
+            if obj not in seen and not _is_toon_node(obj):
+                seen.add(obj)
+                meshes.append(obj)
+            continue
+        from_group = True
+        for s in cmds.listRelatives(obj, ad=True, type="mesh", f=True, ni=True) or []:
+            par = cmds.listRelatives(s, parent=True, f=True) or []
+            if not par:
+                continue
+            t = par[0]
+            if t in seen or _is_toon_node(t) or _root_of(t):
+                continue
+            seen.add(t)
+            if _hidden_below(s, obj):
+                n_hidden += 1
+                continue
+            if have is None:
+                have = _line_kinds_by_source()
+            if kind in have.get(t, ()):
+                n_have += 1
+                continue
+            meshes.append(t)
+    return meshes, from_group, n_hidden, n_have
+
+
+def _group_skip_note(n_hidden, n_have):
+    """グループの中で飛ばしたメッシュの数（'（非表示の 2 個・もう線がある 3 個は飛ばしました）'）。無ければ空。"""
+    skipped = []
+    if n_hidden:
+        skipped.append(u"非表示の {} 個".format(n_hidden))
+    if n_have:
+        skipped.append(u"もう線がある {} 個".format(n_have))
+    return u"（{}は飛ばしました）".format(u"・".join(skipped)) if skipped else u""
+
+
+def _group_gen_note(n_made, n_hidden, n_have):
+    """グループを選んで線を作ったときの知らせ（何個作って、何個飛ばしたか）。"""
+    return u"グループの中の {} 個のメッシュに線を作りました{}。".format(
+        n_made, _group_skip_note(n_hidden, n_have))
 
 
 def _occluder_candidates(nodes):
@@ -5990,6 +6079,8 @@ class ToonOutlineUI(QtWidgets.QDialog):
         self.btn_create = QtWidgets.QPushButton("選択メッシュに輪郭を生成")
         self.btn_create.setToolTip(
             "選択メッシュにスクリーン空間輪郭(SCRN)を生成する。\n"
+            "グループを選ぶと、中のメッシュ全部に作って 1 つのグループにまとめる\n"
+            "（非表示のメッシュ・もう線があるメッシュは飛ばす）。\n"
             "dx11 頂点シェーダでクリップ空間に一定 px 押し出し+距離 attenuation で、\n"
             "どの距離・どのサイズのメッシュでも安定した輪郭を描く(Pencil+4 風)。\n"
             "※ VP2/DirectX11 前提・カメラ依存。ビューポート『テクスチャ表示 ON(ホットキー 6)』で表示。")
@@ -6551,24 +6642,49 @@ class ToonOutlineUI(QtWidgets.QDialog):
         """v0.1.31: メッシュごとのトップグループ <mesh>_outlines を確保。"""
         return self._ensure_group(mesh_short + MESH_GROUP_SUFFIX)
 
-    def _batch_group_name(self, sel):
+    def _batch_group_name(self, sel, from_group=False):
         """v0.1.42: 複数メッシュ選択時に 1 まとめ用の共通グループ名。
-        単一ならメッシュ名で従来グループ、2 個なら 'a_b_outlines'、3+ なら 'a_b_etc_outlines'。"""
+        単一ならメッシュ名で従来グループ、2 個なら 'a_b_outlines'、3+ なら 'a_b_etc_outlines'。
+        v0.1.61: グループを選んだとき（from_group）は 1 つでも '<グループ>_outlines' にまとめる。"""
         if not sel:
             return None
         shorts = [_base(o) for o in sel if o]
-        if len(shorts) <= 1:
+        if not shorts:
             return None
+        if len(shorts) == 1:
+            return shorts[0] + MESH_GROUP_SUFFIX if from_group else None
         if len(shorts) == 2:
             return shorts[0] + "_" + shorts[1] + MESH_GROUP_SUFFIX
         return shorts[0] + "_" + shorts[1] + "_etc" + MESH_GROUP_SUFFIX
 
-    def _ensure_batch_group(self, sel):
+    def _ensure_batch_group(self, sel, from_group=False):
         """v0.1.42: 複数選択は 1 グループへまとめる。単一は None を返して per-mesh へフォールバック。"""
-        name = self._batch_group_name(sel)
+        name = self._batch_group_name(sel, from_group)
         if name is None:
             return None
         return self._ensure_group(name)
+
+    def _gen_targets(self, kind, quiet=False):
+        """v0.1.61: 線を作る対象を選択から決める（グループを選んだら中のメッシュを全部）。
+        返り値: (選択, メッシュ, グループから集めたか, 飛ばした非表示の数, 飛ばした線ありの数)。
+        選択が無い・作れるメッシュが無いときは知らせて（quiet なら知らせない）、メッシュを空で返す。"""
+        sel = cmds.ls(sl=True, long=True, type="transform") or []
+        if not sel:
+            if not quiet:
+                cmds.warning(u"メッシュ（またはメッシュの入ったグループ）を選択してください")
+            return sel, [], False, 0, 0
+        meshes, from_group, n_hidden, n_have = _meshes_for_generate(sel, kind)
+        # まとめるグループの名前に、線そのもの・ツールのグループを入れない
+        sel = [o for o in sel if not _root_of(o) and not _is_toon_node(o)]
+        if not meshes and not quiet:
+            if n_have:
+                cmds.warning(u"選んだグループの中のメッシュには、もうこの線があります（{} 個）。"
+                             u"同じメッシュにもう 1 本作るときは、メッシュを選んでください。".format(n_have))
+            elif n_hidden:
+                cmds.warning(u"選んだグループの中のメッシュは、どれも非表示です（{} 個）。".format(n_hidden))
+            else:
+                cmds.warning(u"選んだものの中に、線を作れるメッシュがありません。")
+        return sel, meshes, from_group, n_hidden, n_have
 
     def _ensure_sub_group(self, parent_group, sub_name):
         """v0.1.31: 指定グループ直下のサブグループを確保。"""
@@ -8240,9 +8356,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
     def create_outlines(self, *args, **kwargs):
         # target_group が来ればそのグループへ、無ければコンボの対象グループへ
         target_group = kwargs.get("target_group", None)
-        sel = cmds.ls(sl=True, long=True, type="transform")
-        if not sel:
-            cmds.warning("メッシュを選択してください"); return
+        # v0.1.61: グループを選んだら中のメッシュを全部
+        sel, meshes, from_group, n_hidden, n_have = self._gen_targets("hull")
+        if not meshes:
+            return
         # 新規ハルラインも UI の現在値ではなく初期値で生成する
         thick = DEFAULT_THICK
         _, sg = _ensure_shader(self._color)
@@ -8254,7 +8371,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
         cmds.undoInfo(openChunk=True)
         made = []
         try:
-            for obj in sel:
+            for obj in meshes:
                 shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True)
                 if not shps:
                     continue
@@ -8353,22 +8470,27 @@ class ToonOutlineUI(QtWidgets.QDialog):
             self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
+        if from_group and made:
+            cmds.warning(_group_gen_note(len(made), n_hidden, n_have))
 
     # ========== エッジライン（チューブ） ==========
-    def create_fresnel_outline(self, *args):
+    def create_fresnel_outline(self, *args, **kwargs):
         """選択メッシュにフレネル輪郭ライン（カメラから見て寝た縁＝シルエット/凹みに線）を生成。
         背面法の凹凸ズレが出ず、VP2/Maya Software のバッチでも反映。カメラ依存。"""
-        sel = cmds.ls(sl=True, long=True, type="transform")
-        if not sel:
-            cmds.warning("メッシュを選択してください"); return
+        # v0.1.61: グループを選んだら中のメッシュを全部（1 つのライングループにまとめる）。
+        # sub=True はスクリーン輪郭と一緒に作るとき（作れるメッシュが無くても知らせない）
+        sub = kwargs.get("sub", False)
+        sel, meshes, from_group, n_hidden, n_have = self._gen_targets("fresnel", quiet=sub)
+        if not meshes:
+            return
         thick = DEFAULT_THICK
 
         cmds.undoInfo(openChunk=True)
         made = []
         try:
             # v0.1.42: 複数選択時は 1 グループへまとめる
-            batch_grp = self._ensure_batch_group(sel)
-            for obj in sel:
+            batch_grp = self._ensure_batch_group(sel, from_group)
+            for obj in meshes:
                 shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True)
                 if not shps:
                     continue
@@ -8434,23 +8556,28 @@ class ToonOutlineUI(QtWidgets.QDialog):
         finally:
             cmds.undoInfo(closeChunk=True)
         if made:
-            cmds.warning("フレネル輪郭はハードウェアシェーダです。ビューポートの "
-                         "「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
+            note = _group_gen_note(len(made), n_hidden, n_have) if (from_group and not sub) else u""
+            cmds.warning(note + u"フレネル輪郭はハードウェアシェーダです。ビューポートの "
+                         u"「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
 
     def create_screen_outline(self, *args):
         """選択メッシュにスクリーン輪郭（dx11 頂点シェーダでクリップ空間に一定px押し出し）を生成。
-        ワールド押し出しの隙間/浮きが出ず、凸部でも均一太さ。重なり/シルエットのみ・カメラ依存。"""
-        sel = cmds.ls(sl=True, long=True, type="transform")
-        if not sel:
-            cmds.warning("メッシュを選択してください"); return
+        ワールド押し出しの隙間/浮きが出ず、凸部でも均一太さ。重なり/シルエットのみ・カメラ依存。
+        v0.1.61: グループを選んだら中のメッシュを全部（1 つのライングループにまとめる）。"""
+        sel, meshes, from_group, n_hidden, n_have = self._gen_targets("screen")
+        if not meshes:
+            # グループを選び直したとき: 輪郭はもうあっても、フレネル・クリースのチェックの分は足す
+            if from_group and n_have:
+                self._screen_outline_extras(sel)
+            return
         thick = DEFAULT_THICK
 
         cmds.undoInfo(openChunk=True)
         made = []
         try:
             # v0.1.42: 複数選択時は 1 グループへまとめる（単一は per-mesh）
-            batch_grp = self._ensure_batch_group(sel)
-            for obj in sel:
+            batch_grp = self._ensure_batch_group(sel, from_group)
+            for obj in meshes:
                 shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True)
                 if not shps:
                     continue
@@ -8529,54 +8656,54 @@ class ToonOutlineUI(QtWidgets.QDialog):
         finally:
             cmds.undoInfo(closeChunk=True)
         if made:
-            cmds.warning("スクリーン輪郭はハードウェアシェーダです。ビューポートの "
-                         "「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
+            note = _group_gen_note(len(made), n_hidden, n_have) if from_group else u""
+            cmds.warning(note + u"スクリーン輪郭はハードウェアシェーダです。ビューポートの "
+                         u"「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
+            self._screen_outline_extras(sel)
+
+    def _screen_outline_extras(self, sel):
+        """スクリーン輪郭と一緒に作る線（チェックが入っているもの）を、同じ選択に作る。"""
         # オプション: 内側の折れ目/溝用にフレネル輪郭も一緒に生成
-        if made and getattr(self, "chk_scrn_fresnel", None) is not None \
+        if getattr(self, "chk_scrn_fresnel", None) is not None \
                 and self.chk_scrn_fresnel.isChecked() and sel:
             try:
                 cmds.select(sel, r=True)
             except Exception:
                 pass
-            self.create_fresnel_outline()
+            self.create_fresnel_outline(sub=True)
         # オプション: 硬いエッジ(折り目)にチューブ状クリース線も一緒に生成
-        if made and getattr(self, "chk_scrn_crease", None) is not None \
+        if getattr(self, "chk_scrn_crease", None) is not None \
                 and self.chk_scrn_crease.isChecked() and sel:
             try:
                 cmds.select(sel, r=True)
             except Exception:
                 pass
-            self.create_crease_lines()
+            self.create_crease_lines(sub=True)
 
-    def create_crease_lines(self, *args):
+    def create_crease_lines(self, *args, **kwargs):
         """選択メッシュのクリース（折れ目）＋ボーダー（開境界）エッジを自動検出し、
         そこにチューブ状のエッジラインを生成する（カメラ非依存・全レンダラー/バッチ対応）。
-        ※ シルエット（重なり/浮き隙間）はカメラ依存のため別途。ここでは折れ目/境界のみ。"""
-        sel = cmds.ls(sl=True, long=True, type="transform")
-        if not sel:
-            cmds.warning("メッシュを選択してください"); return
+        ※ シルエット（重なり/浮き隙間）はカメラ依存のため別途。ここでは折れ目/境界のみ。
+        v0.1.61: グループを選んだら中のメッシュを全部。sub=True はスクリーン輪郭と一緒に作るとき
+        （作れるメッシュが無くても知らせない）。"""
+        sel, meshes, from_group, n_hidden, n_have = self._gen_targets(
+            "crease", quiet=kwargs.get("sub", False))
+        if not meshes:
+            return
         # しきい値は UI スピンから取得（無ければ既定 CREASE_ANGLE）。
         try:
             crease_angle = float(self.spn_crease_angle.value())
         except Exception:
             crease_angle = CREASE_ANGLE
         # v0.1.28: 生成時はプロファイル適用しない（作成後にパネルで調整する運用）。
-        crease_profile_str = None
-        # 生成前の EDGE_TAG ライン集合を snapshot（生成後に差分で新規ラインを特定）
-        def _all_edges():
-            out = set()
-            for t in cmds.ls(type="transform", long=True) or []:
-                if cmds.attributeQuery(EDGE_TAG, node=t, exists=True):
-                    out.add(t)
-            return out
-        before = _all_edges()
         made = 0
         skipped = 0
         cmds.undoInfo(openChunk=True)
         try:
+            _, sg = _ensure_shader(self._color)
             # v0.1.42: 複数選択時は 1 共通グループ配下にクリースをまとめる
-            batch_grp = self._ensure_batch_group(sel)
-            for obj in sel:
+            batch_grp = self._ensure_batch_group(sel, from_group)
+            for obj in meshes:
                 shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True)
                 if not shps:
                     continue
@@ -8602,26 +8729,19 @@ class ToonOutlineUI(QtWidgets.QDialog):
                     # v0.1.52: フルパスで選ぶ（短い名前が同じメッシュが他にあると選択に失敗し、
                     # 1 本も作られないまま何も言わずに終わっていた）
                     comps = ["{}.e[{}]".format(obj, i) for i in chain]
-                    cmds.select(comps, r=True)
+                    # v0.1.61: クリースのサブグループへ直接作る（以前は create_edge_line 経由で
+                    # 1 本ごとにツリーを更新し、<mesh>_outlines を作ってから移していた。グループを選ぶと
+                    # メッシュが多く、遅いうえに空のグループが残った）
                     try:
-                        self.create_edge_line()
-                        any_made = True
+                        ln = self._make_edge_line(obj, comps, sg, grp=crease_sub)
                     except Exception:
-                        pass
-                # v0.1.31: 新規作成されたエッジラインをこのメッシュのクリースサブグループへ移動＋タグ付け
-                after_edges = _all_edges()
-                new_now = after_edges - before
-                before = after_edges   # 次のメッシュのため update
-                for ln in new_now:
+                        ln = None
+                    if not ln:
+                        continue
+                    any_made = True
                     if not cmds.attributeQuery(CREASE_TAG, node=ln, exists=True):
                         try: cmds.addAttr(ln, ln=CREASE_TAG, at="bool", dv=True)
                         except Exception: pass
-                    try:
-                        cur_parent = cmds.listRelatives(ln, parent=True, f=True)
-                        if not cur_parent or cur_parent[0] != crease_sub:
-                            cmds.parent(ln, crease_sub)
-                    except Exception:
-                        pass
                 if any_made:
                     made += 1
             # v0.1.60: 選択の解除とツリー更新も同じ Undo に入れる（Ctrl+Z 1 回で生成が戻るように）
@@ -8630,33 +8750,29 @@ class ToonOutlineUI(QtWidgets.QDialog):
         finally:
             cmds.undoInfo(closeChunk=True)
         if made:
-            cmds.warning("クリース/境界エッジにラインを生成しました（{} メッシュ）。"
-                         "折れ目/境界が無いメッシュは生成されません。".format(made))
+            note = _group_skip_note(n_hidden, n_have) if (from_group and not kwargs.get("sub")) else u""
+            cmds.warning(u"クリース/境界エッジにラインを生成しました（{} メッシュ）{}。"
+                         u"折れ目/境界が無いメッシュは生成されません。".format(made, note))
         elif skipped:
-            cmds.warning("クリース（二面角>{:.0f}°）も境界エッジも見つかりませんでした"
-                         "（滑らかな閉曲面では折れ目が無いため線は出ません）。".format(crease_angle))
+            cmds.warning(u"クリース（二面角>{:.0f}°）も境界エッジも見つかりませんでした"
+                         u"（滑らかな閉曲面では折れ目が無いため線は出ません）。".format(crease_angle))
 
     def create_material_boundary_lines(self, *args):
         """v0.1.38: 選択メッシュで隣接 2 面の shadingEngine が異なるエッジを検出し、
         そこにチューブ状のライン（マテリアル境界）を生成。カメラ非依存・全レンダラー対応。
-        単一 SG メッシュは対象外。"""
-        sel = cmds.ls(sl=True, long=True, type="transform")
-        if not sel:
-            cmds.warning("メッシュを選択してください"); return
-        def _all_edges():
-            out = set()
-            for t in cmds.ls(type="transform", long=True) or []:
-                if cmds.attributeQuery(EDGE_TAG, node=t, exists=True):
-                    out.add(t)
-            return out
-        before = _all_edges()
+        単一 SG メッシュは対象外。
+        v0.1.61: グループを選んだら中のメッシュを全部。"""
+        sel, meshes, from_group, n_hidden, n_have = self._gen_targets("matbound")
+        if not meshes:
+            return
         made = 0
         skipped = 0
         cmds.undoInfo(openChunk=True)
         try:
+            _, sg = _ensure_shader(self._color)
             # v0.1.42: 複数選択時は 1 共通グループ配下にマテリアル境界をまとめる
-            batch_grp = self._ensure_batch_group(sel)
-            for obj in sel:
+            batch_grp = self._ensure_batch_group(sel, from_group)
+            for obj in meshes:
                 shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True)
                 if not shps:
                     continue
@@ -8677,25 +8793,17 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 for chain in chains:
                     if not chain: continue
                     comps = ["{}.e[{}]".format(obj, i) for i in chain]   # v0.1.52: フルパス
-                    cmds.select(comps, r=True)
+                    # v0.1.61: サブグループへ直接作る（クリース線と同じ）
                     try:
-                        self.create_edge_line()
-                        any_made = True
+                        ln = self._make_edge_line(obj, comps, sg, grp=mb_sub)
                     except Exception:
-                        pass
-                after_edges = _all_edges()
-                new_now = after_edges - before
-                before = after_edges
-                for ln in new_now:
+                        ln = None
+                    if not ln:
+                        continue
+                    any_made = True
                     if not cmds.attributeQuery(MATBOUND_TAG, node=ln, exists=True):
                         try: cmds.addAttr(ln, ln=MATBOUND_TAG, at="bool", dv=True)
                         except Exception: pass
-                    try:
-                        cur_parent = cmds.listRelatives(ln, parent=True, f=True)
-                        if not cur_parent or cur_parent[0] != mb_sub:
-                            cmds.parent(ln, mb_sub)
-                    except Exception:
-                        pass
                 if any_made:
                     made += 1
             cmds.select(clear=True)      # v0.1.60: 同じ Undo に入れる
@@ -8703,8 +8811,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
         finally:
             cmds.undoInfo(closeChunk=True)
         if made:
-            cmds.warning("マテリアル境界にラインを生成しました（{} メッシュ）。"
-                         "単一 SG のメッシュは対象外です。".format(made))
+            note = _group_skip_note(n_hidden, n_have) if from_group else u""
+            cmds.warning(u"マテリアル境界にラインを生成しました（{} メッシュ）{}。"
+                         u"単一 SG のメッシュは対象外です。".format(made, note))
         elif skipped:
             cmds.warning("マテリアル境界が見つかりませんでした"
                          "（全選択メッシュが単一 SG、または面ごとの shadingEngine が同じ）。")
@@ -8744,13 +8853,16 @@ class ToonOutlineUI(QtWidgets.QDialog):
         if len(chains) > 1:
             cmds.warning(u"選んだエッジは一本につながっていないので、{} 本の線に分けて作りました".format(made))
 
-    def _make_edge_line(self, obj, comps, sg):
-        """一本道のエッジ（comps）に沿ってチューブの線を 1 本作り、その線を返す（Undo のまとまりは呼び出し側）。"""
+    def _make_edge_line(self, obj, comps, sg, grp=None):
+        """一本道のエッジ（comps）に沿ってチューブの線を 1 本作り、その線を返す（Undo のまとまりは呼び出し側）。
+        grp: 入れるグループ（クリース線・マテリアル境界の線はそのサブグループ）。無ければ <mesh>_outlines/__Edges__。"""
         thick = DEFAULT_EDGE_THICK     # 新規エッジラインは UI の現在値ではなく初期値で生成する
         # v0.1.31: <mesh>_outlines/__Edges__ サブグループへ
         # （v0.1.52: グループ名はパス・ネームスペースを外した名前で作る）
         mesh_short = _base(obj) if obj else None
-        if mesh_short:
+        if grp:
+            pass
+        elif mesh_short:
             grp = self._ensure_sub_group(self._ensure_mesh_group(mesh_short), EDGES_GROUP_NAME)
         else:
             grp = self._current_group()
