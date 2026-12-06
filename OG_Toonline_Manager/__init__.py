@@ -358,7 +358,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.59"
+__version__ = "0.1.60"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -435,6 +435,146 @@ def _rename_ctrl_nodes(old_base, new_base):
                 cmds.rename(old_base + s, new_base + s)
             except Exception:
                 pass
+
+
+# ---- v0.1.60: 名前の重なり ----
+# Maya は別の親の下なら同じ短い名前を許す（cmds.rename / createNode も重ならない名前にはしない）。
+# 別々のグループに同じ名前の線（edgeLine1 など）があるとコントローラーも同じ名前になり、名前で探す
+# 太さの計算ノード（<ctrl>_thkA など）や個別カラーのシェーダを 2 本の線で共有して、片方を変えると
+# もう片方も変わっていた。
+
+def _full(node):
+    return (cmds.ls(node, long=True) or [node])[0]
+
+
+def _name_count(name):
+    """その短い名前のノードの数（別の親の下の同じ名前も数える）。"""
+    try:
+        return len(cmds.ls(name) or [])
+    except Exception:
+        return 1 if cmds.objExists(name) else 0
+
+
+def _unique_name(name, suffixes=()):
+    """シーンのどこにも無い短い名前（name + 各 suffix のノードも無いもの）。あれば末尾の番号を増やす。"""
+    def free(n):
+        return _name_count(n) == 0 and not any(cmds.objExists(n + s) for s in suffixes)
+    if free(name):
+        return name
+    i = len(name)
+    while i > 0 and name[i - 1].isdigit():
+        i -= 1
+    stem = name[:i]
+    k = int(name[i:]) + 1 if i < len(name) else 1
+    while not free(stem + str(k)):
+        k += 1
+    return stem + str(k)
+
+
+def _lines_using(node):
+    """そのノードを使っているライン（フルパスの集合）。シェーダ・SG は割り当て先の線も数える。"""
+    out = set()
+    if not node or not cmds.objExists(node):
+        return out
+    try:
+        sgs = [node] if cmds.nodeType(node) == "shadingEngine" else \
+            (cmds.listConnections(node, s=False, d=True, type="shadingEngine") or [])
+    except Exception:
+        sgs = []
+    cands = list(cmds.listConnections(node, s=True, d=False) or [])
+    for sg in sgs:
+        for mem in cmds.sets(sg, q=True) or []:
+            n = mem.split(".")[0]
+            cands.append(n)
+            cands.extend(cmds.listRelatives(n, parent=True, f=True) or [])
+    for n in cands:
+        if _attr_exists(n, TAG):
+            out.add(_full(n))
+    return out
+
+
+def _disconnect(src, dst):
+    """つながっているときだけ外す。"""
+    try:
+        if cmds.isConnected(src, dst):
+            cmds.disconnectAttr(src, dst)
+    except Exception:
+        pass
+
+
+def _used_by_other_line(node, line):
+    """node を line 以外のラインも使っているか（前の版で同じ名前の線と共有したもの）。"""
+    me = _full(line)
+    return any(x != me for x in _lines_using(node))
+
+
+def _is_line_ctrl(node):
+    """ラインのコントローラーか（message がラインの CTRL_LINK につながっている）。"""
+    for p in cmds.listConnections(node + ".message", s=False, d=True, p=True) or []:
+        owner, _, attr = p.rpartition(".")
+        if attr == CTRL_LINK and _attr_exists(owner, TAG):
+            return True
+    return False
+
+
+def _ctrl_name_clash(ctrl):
+    """コントローラーの名前が他のラインのコントローラーと同じか、名前で探す太さの計算ノードを
+    別のコントローラーが使っているか。"""
+    base = _short(ctrl)
+    me = _full(ctrl)
+    for n in cmds.ls(base, long=True) or []:
+        if n != me and _is_line_ctrl(n):
+            return True
+    mA = base + "_thkA"
+    if cmds.objExists(mA):
+        src = cmds.listConnections(mA + ".input1", s=True, d=False) or []
+        if src and _full(src[0]) != me:
+            return True
+    return False
+
+
+_CTRL_REPAIRING = [False]
+
+
+def _repair_ctrl_name_clashes():
+    """名前が重なったコントローラーに重ならない名前を付け、太さの計算ノードを線ごとに作り直す。
+    計算ノードを使っている（_thkA につながっている）コントローラーは名前をそのままにする。"""
+    if _CTRL_REPAIRING[0]:
+        return
+    _CTRL_REPAIRING[0] = True
+    try:
+        by_name = {}
+        for t in cmds.ls(type="transform", long=True) or []:
+            if not _attr_exists(t, TAG) or _is_foreign(t):
+                continue
+            c = _ctrl_of(t)
+            if c:
+                by_name.setdefault(_short(c), []).append(t)
+        redo = []
+        for name, lines in by_name.items():
+            ctrls = [_full(_ctrl_of(ln)) for ln in lines]
+            if not any(_ctrl_name_clash(c) for c in ctrls):
+                continue
+            owner = None
+            if cmds.objExists(name + "_thkA"):
+                src = cmds.listConnections(name + "_thkA.input1", s=True, d=False) or []
+                if src:
+                    owner = _full(src[0])
+            for c in ctrls:
+                if c == owner:
+                    continue
+                try:
+                    cmds.rename(c, _unique_name(name, _CTRL_NODE_SUFFIXES))
+                except Exception:
+                    pass
+            redo.extend(lines)
+        for ln in redo:
+            try:
+                _ensure_thickness_chain(ln)
+            except Exception:
+                pass
+    finally:
+        _CTRL_REPAIRING[0] = False
 
 
 def _clear_line_caches():
@@ -946,16 +1086,24 @@ def _tube_own_shader(line, rgb):
     """チューブ専用の surfaceShader/SG（無ければ作って割り当てる）。個別カラーと同じ名前。"""
     # v0.1.53: 線色属性がつながっている surfaceShader があればそれを使う（リファレンスしたアセットの
     # 'chrA:toonCol_..._SS' は名前では見つからず、ショット側に別のシェーダを作って差し替えていた）
+    # v0.1.60: 別の線にも割り当たっているシェーダ（前の版で同じ名前の線と共有したもの）は使わず、
+    # 自分の色の接続を外して、この線だけのシェーダを作る
     if _attr_exists(line, LN_COLOR):
         for ss0 in cmds.listConnections(line + "." + LN_COLOR, s=False, d=True,
                                         type="surfaceShader") or []:
-            return ss0
+            if not _used_by_other_line(ss0, line):
+                return ss0
+            _disconnect(line + "." + LN_COLOR, ss0 + ".outColor")
         bl = _tube_trace_blend(line)     # 色トレスを組んだチューブは blendColors の先
         if bl:
             for ss0 in cmds.listConnections(bl + ".output", s=False, d=True,
                                             type="surfaceShader") or []:
-                return ss0
+                if not _used_by_other_line(ss0, line):
+                    return ss0
+                _disconnect(bl + ".output", ss0 + ".outColor")
     base = COL_PREFIX + _base(line)
+    if any(cmds.objExists(base + s) and _used_by_other_line(base + s, line) for s in ("_SS", "_SG")):
+        base = _unique_name(base, ("_SS", "_SG"))
     ss = base + "_SS"
     sg = base + "_SG"
     if not cmds.objExists(ss):
@@ -1028,9 +1176,20 @@ def _ensure_line_render_attrs(line):
         # 色トレスを組んだチューブは blendColors 経由（LN_COLOR → blend.color2）なので、直接つなぎ直さない
         if not _tube_trace_blend(line):
             _connect(line + "." + LN_COLOR, ss + ".outColor")
-        rev = _base(line) + "_OG_visRev"
-        if not cmds.objExists(rev):
-            rev = cmds.createNode("reverse", name=rev)
+        # v0.1.60: つながっている reverse を使う。別の線と共有していたら外して、この線の分を作る
+        rev = None
+        for r0 in cmds.listConnections(line + "." + LN_SHOW_VIS, s=False, d=True, type="reverse") or []:
+            if not _used_by_other_line(r0, line):
+                rev = r0
+                break
+            for ax in ("X", "Y", "Z"):
+                _disconnect(line + "." + LN_SHOW_VIS, r0 + ".input" + ax)
+        if rev is None:
+            rev = _base(line) + "_OG_visRev"
+            if cmds.objExists(rev) and _used_by_other_line(rev, line):
+                rev = _unique_name(rev)
+            if not cmds.objExists(rev):
+                rev = cmds.createNode("reverse", name=rev)
         for ax in ("X", "Y", "Z"):
             _connect(line + "." + LN_SHOW_VIS, rev + ".input" + ax)
         _connect(rev + ".output", ss + ".outTransparency")
@@ -1262,12 +1421,32 @@ def _ensure_tube_trace(line, recompute=False):
         cur = (0.0, 0.0, 0.0)
     ss = _tube_own_shader(line, cur)
     base = _base(line)
-    mul = base + "_OG_traceMul"
-    if not cmds.objExists(mul):
-        mul = cmds.createNode("multiplyDivide", name=mul)
-    blend = _tube_trace_blend(line) or base + "_OG_traceBlend"
-    if not cmds.objExists(blend):
-        blend = cmds.createNode("blendColors", name=blend)
+    # v0.1.60: 名前で見つけたノードを別の線が使っていたら（同じ名前の線）、この線の分を作る
+    mul = None
+    for n0 in cmds.listConnections(line + "." + LN_TRACE_RAW, s=False, d=True, type="multiplyDivide") or []:
+        if not _used_by_other_line(n0, line):
+            mul = n0
+            break
+        _disconnect(line + "." + LN_TRACE_RAW, n0 + ".input1")
+        for ax in ("X", "Y", "Z"):
+            _disconnect(line + "." + LN_TRACE_DARK, n0 + ".input2" + ax)
+    if mul is None:
+        mul = base + "_OG_traceMul"
+        if cmds.objExists(mul) and _used_by_other_line(mul, line):
+            mul = _unique_name(mul)
+        if not cmds.objExists(mul):
+            mul = cmds.createNode("multiplyDivide", name=mul)
+    blend = _tube_trace_blend(line)
+    if blend and _used_by_other_line(blend, line):
+        _disconnect(line + "." + LN_COLOR, blend + ".color2")
+        _disconnect(line + "." + LN_TRACE, blend + ".blender")
+        blend = None
+    if blend is None:
+        blend = base + "_OG_traceBlend"
+        if cmds.objExists(blend) and _used_by_other_line(blend, line):
+            blend = _unique_name(blend)
+        if not cmds.objExists(blend):
+            blend = cmds.createNode("blendColors", name=blend)
     _connect(line + "." + LN_TRACE_RAW, mul + ".input1")
     for ax in ("X", "Y", "Z"):
         _connect(line + "." + LN_TRACE_DARK, mul + ".input2" + ax)
@@ -3476,8 +3655,9 @@ def _ensure_group_ctrl(group):
 
 
 def _create_line_ctrl(line, thick):
-    """ライン用コントローラー（黄）を作成し、line と message で関連付ける（親子付けは呼び出し側）。"""
-    ctrl = cmds.createNode("transform", name=_short(line) + CTRL_SUFFIX)
+    """ライン用コントローラー（黄）を作成し、line と message で関連付ける（親子付けは呼び出し側）。
+    v0.1.60: 名前は他のどのノードとも重ならないものにする（太さの計算ノードを名前で探すため）。"""
+    ctrl = cmds.createNode("transform", name=_unique_name(_short(line) + CTRL_SUFFIX, _CTRL_NODE_SUFFIXES))
     for at, dv in ((CTRL_THICK, thick), (CTRL_CURV, 0.0), (CTRL_CAP, 3.0),
                    (CTRL_CMIN, DEFAULT_CMIN), (CTRL_TAPER, 0.0)):
         cmds.addAttr(ctrl, ln=at, at="double", dv=dv, keyable=True)
@@ -4101,6 +4281,11 @@ def _ensure_thickness_chain(line):
     ctrl = _ctrl_of(line)
     if not target or not ctrl:
         return
+    # v0.1.60: コントローラーの名前が他の線と重なっていたら、先に名前を付け直して線ごとに作り直す
+    # （このラインも作り直すので、ここで終わる）
+    if not _CTRL_REPAIRING[0] and _ctrl_name_clash(ctrl):
+        _repair_ctrl_name_clashes()
+        return
     gctrl = _ensure_global_ctrl()
     grp = _line_group(line)
     grpctrl = _ensure_group_ctrl(grp) if grp else None
@@ -4675,6 +4860,44 @@ def _split_edges_into_chains(shape, edge_indices):
         if chain:
             chains.append(chain)
     return chains
+
+
+def _edge_chains_by_mesh(edges):
+    """v0.1.60: 選択エッジ（'obj.e[3]' の並び）をメッシュごとに分け、さらに一本道（polyToCurve が
+    受け付ける並び）に分ける。戻り値: [(メッシュの transform のフルパス, ['<フルパス>.e[i]', ...]), ...]。
+    （polyToCurve は枝分かれ・離れたエッジを含むと一部だけカーブにして残りを捨てていた）"""
+    by_obj = {}
+    order = []
+    for e in edges:
+        node, sep, rest = e.rpartition(".e[")
+        if not sep:
+            continue
+        try:
+            idx = int(rest.rstrip("]"))
+        except ValueError:
+            continue
+        objs = cmds.ls(node, long=True) or []
+        if not objs:
+            continue
+        obj = objs[0]
+        if cmds.objectType(obj) == "mesh":
+            par = cmds.listRelatives(obj, parent=True, f=True) or []
+            if not par:
+                continue
+            obj = par[0]
+        if obj not in by_obj:
+            by_obj[obj] = []
+            order.append(obj)
+        by_obj[obj].append(idx)
+    out = []
+    for obj in order:
+        shps = cmds.listRelatives(obj, shapes=True, type="mesh", ni=True, f=True) or []
+        if not shps:
+            continue
+        for chain in _split_edges_into_chains(shps[0], sorted(set(by_obj[obj]))):
+            if chain:
+                out.append((obj, ["{}.e[{}]".format(obj, i) for i in chain]))
+    return out
 
 
 def _gapfill_of(line):
@@ -6877,12 +7100,16 @@ class ToonOutlineUI(QtWidgets.QDialog):
         """ラインの個別カラー用 surfaceShader/SG を確保。"""
         # v0.1.53: いま割り当てている個別カラーのシェーダがあればそれを使う（リファレンスしたアセットの
         # シェーダは名前空間付きで、名前では見つからない）
+        # v0.1.60: 別の線にも割り当たっているもの（前の版で同じ名前の線と共有したもの）は使わない
         sh = self._shape_of(line)
         for sg0 in (cmds.listConnections(sh, type="shadingEngine") or []) if sh else []:
             for ss0 in cmds.listConnections(sg0 + ".surfaceShader") or []:
-                if _short(ss0).split(":")[-1].startswith(COL_PREFIX) and ss0.endswith("_SS"):
+                if (_short(ss0).split(":")[-1].startswith(COL_PREFIX) and ss0.endswith("_SS")
+                        and not _used_by_other_line(sg0, line)):
                     return ss0, sg0
         base = COL_PREFIX + _base(line)
+        if any(cmds.objExists(base + s) and _used_by_other_line(base + s, line) for s in ("_SS", "_SG")):
+            base = _unique_name(base, ("_SS", "_SG"))
         ss = base + "_SS"
         sg = base + "_SG"
         if not cmds.objExists(ss):
@@ -7861,11 +8088,18 @@ class ToonOutlineUI(QtWidgets.QDialog):
                         or _attr_exists(line, LN_COLOR)):
                     _scrn_set_color(line, self._color)
                     continue
+                old_sgs = [s0 for s0 in ((cmds.listConnections(sh, type="shadingEngine") or []) if sh else [])
+                           if _short(s0).split(":")[-1].startswith(COL_PREFIX)]
                 if sh:
                     cmds.sets(sh, e=True, forceElement=sg)
                 base = COL_PREFIX + _base(line)
-                for n in (base + "_SG", base + "_SS"):
-                    if cmds.objExists(n):
+                # v0.1.60: 名前で見つけたものでも、別の線が使っていれば消さない（同じ名前の線のシェーダ）
+                cands = [base + "_SG", base + "_SS"]
+                for s0 in old_sgs:
+                    cands.append(s0)
+                    cands.extend(cmds.listConnections(s0 + ".surfaceShader") or [])
+                for n in cands:
+                    if cmds.objExists(n) and not _lines_using(n):
                         try:
                             cmds.delete(n)
                         except Exception:
@@ -8114,10 +8348,11 @@ class ToonOutlineUI(QtWidgets.QDialog):
             cmds.select(clear=True)
             # 取りこぼしたハンドルがあればトップから退避（確実化）
             self._stash_loose_handles()
+            # v0.1.60: ツリー更新も同じ Undo に入れる（新しいグループのコントローラーを作るので、
+            # 外にあると Ctrl+Z 1 回で生成が戻らなかった）
+            self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
-
-        self.refresh_tree()
 
     # ========== エッジライン（チューブ） ==========
     def create_fresnel_outline(self, *args):
@@ -8195,9 +8430,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 made.append(dup)
             cmds.select(clear=True)
             self._stash_loose_handles()
+            self.refresh_tree()     # v0.1.60: 同じ Undo に入れる
         finally:
             cmds.undoInfo(closeChunk=True)
-        self.refresh_tree()
         if made:
             cmds.warning("フレネル輪郭はハードウェアシェーダです。ビューポートの "
                          "「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
@@ -8290,9 +8525,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 made.append(dup)
             cmds.select(clear=True)
             self._stash_loose_handles()
+            self.refresh_tree()     # v0.1.60: 同じ Undo に入れる
         finally:
             cmds.undoInfo(closeChunk=True)
-        self.refresh_tree()
         if made:
             cmds.warning("スクリーン輪郭はハードウェアシェーダです。ビューポートの "
                          "「テクスチャ表示 ON（ホットキー 6）」で表示されます。")
@@ -8389,10 +8624,11 @@ class ToonOutlineUI(QtWidgets.QDialog):
                         pass
                 if any_made:
                     made += 1
+            # v0.1.60: 選択の解除とツリー更新も同じ Undo に入れる（Ctrl+Z 1 回で生成が戻るように）
+            cmds.select(clear=True)
+            self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
-        cmds.select(clear=True)
-        self.refresh_tree()
         if made:
             cmds.warning("クリース/境界エッジにラインを生成しました（{} メッシュ）。"
                          "折れ目/境界が無いメッシュは生成されません。".format(made))
@@ -8462,10 +8698,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
                         pass
                 if any_made:
                     made += 1
+            cmds.select(clear=True)      # v0.1.60: 同じ Undo に入れる
+            self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
-        cmds.select(clear=True)
-        self.refresh_tree()
         if made:
             cmds.warning("マテリアル境界にラインを生成しました（{} メッシュ）。"
                          "単一 SG のメッシュは対象外です。".format(made))
@@ -8474,116 +8710,120 @@ class ToonOutlineUI(QtWidgets.QDialog):
                          "（全選択メッシュが単一 SG、または面ごとの shadingEngine が同じ）。")
 
     def create_edge_line(self, *args):
-        """選択ポリゴンエッジに沿ってチューブ状のラインを追加（太さ調整可・元に追従）。"""
+        """選択ポリゴンエッジに沿ってチューブ状のラインを追加（太さ調整可・元に追従）。
+        v0.1.60: 枝分かれ・離れたエッジを含む選択は、一本道ごとに別の線にする（以前は polyToCurve が
+        一部だけ線にして残りを捨て、「Not all selected edges were used in the curve」の警告が出ていた）。
+        """
         sel = cmds.ls(sl=True, fl=True) or []
         edges = cmds.filterExpand(sel, sm=32) or []
         if not edges:
             cmds.warning("メッシュのエッジを選択してください"); return
-        # 新規エッジラインは UI の現在値ではなく初期値で生成する
-        thick = DEFAULT_EDGE_THICK
-        _, sg = _ensure_shader(self._color)
-        # v0.1.31: エッジ所属メッシュを特定 → <mesh>_outlines/__Edges__ サブグループへ
-        mesh_short = None
-        try:
-            # edges[0] = "pCube1.e[3]" → mesh transform name
-            mesh_sh_path = edges[0].split(".")[0]
-            # path may be short or full; get the mesh shape → parent transform short name
-            shp = (cmds.ls(mesh_sh_path, type="transform", long=True)
-                   or cmds.ls(mesh_sh_path, type="mesh", long=True) or [])
-            if shp:
-                node = shp[0]
-                # v0.1.52: グループ名はパス・ネームスペースを外した名前で作る
-                # （'charA|box' や 'chr:box' のままだと名前として作れない/名前空間に入る）
-                if cmds.objectType(node) == "mesh":
-                    par = cmds.listRelatives(node, parent=True, f=True) or []
-                    if par: mesh_short = _base(par[0])
-                else:
-                    mesh_short = _base(node)
-        except Exception:
-            mesh_short = None
-        if mesh_short:
-            mesh_grp = self._ensure_mesh_group(mesh_short)
-            grp = self._ensure_sub_group(mesh_grp, EDGES_GROUP_NAME)
-        else:
-            grp = self._current_group()
-
+        chains = _edge_chains_by_mesh(edges)
+        if not chains:
+            cmds.warning("メッシュのエッジを選択してください"); return
+        made = 0
         cmds.undoInfo(openChunk=True)
-        line = None
         try:
-            cmds.select(edges, r=True)
-            # エッジ → カーブ（履歴付き＝メッシュ変形/移動に追従）
-            curve = cmds.polyToCurve(form=2, degree=1, ch=True)[0]
-            # 細い円プロファイル（実太さは textureDeformer.offset で出す）
-            circ = cmds.circle(radius=EDGE_BASE_RADIUS, normal=(0, 1, 0), ch=True)
-            circ_x = circ[0]
-            # カーブに沿って押し出し → NURBS チューブ
-            surf = cmds.extrude(circ_x, curve, et=2, fixedPath=True, useComponentPivot=1,
-                                useProfileNormal=True, reverseSurfaceIfPathReversed=True,
-                                ch=True)[0]
-            # ポリゴン化（履歴付き）
-            line = cmds.nurbsToPoly(surf, ch=True, polygonType=1, format=2,
-                                    uType=3, uNumber=1, vType=3, vNumber=1)[0]
-            line = cmds.rename(line, "edgeLine1")
-            lshape = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True)[0]
-
-            # チューブの法線が内向きだと textureDeformer が内側へ押し込み、offset が基準半径を
-            # 超えるとチューブが反転する。生成直後に外向きか調べ、内向きなら法線反転を履歴に積む
-            # （textureDeformer の前に積むことで、deformer が外向き法線を読んで必ず膨らむ）。
-            if not _tube_normals_outward(lshape, curve):
-                try:
-                    cmds.polyNormal(lshape, normalMode=0, ch=True)
-                except Exception:
-                    pass
-
-            # hull ラインと同じく textureDeformer で太さ(offset)＋曲率起伏(weightList)を出す
-            td = cmds.textureDeformer(lshape, strength=0, offset=thick, direction="Normal")
-            defm = td[0]
-            handle = None
-            for c in (cmds.listConnections(defm, type="transform") or []):
-                if "textureDeformerHandle" in _short(c):
-                    handle = c
-                    break
-            if handle is None and len(td) > 1:
-                handle = td[1]
-            self._tuck_handle(handle)
-
-            cmds.sets(lshape, e=True, forceElement=sg)
-            for at in (TAG, EDGE_TAG):
-                if not cmds.attributeQuery(at, node=line, exists=True):
-                    cmds.addAttr(line, ln=at, at="bool", dv=True)
-            # 中間ノード（カーブ/円/NURBS面）はラインの子に隠して格納（履歴は保持）
-            for n in (curve, circ_x, surf):
-                if n and cmds.objExists(n):
-                    try:
-                        cmds.setAttr(n + ".visibility", 0)
-                        cmds.setAttr(n + ".hiddenInOutliner", 1)
-                        cmds.parent(n, line)
-                    except Exception:
-                        pass
-            line = cmds.parent(line, grp)[0]
-            ctrl = _ensure_line_anim(line, thick)
-            # 各項目を初期値で生成（太さ/曲率起伏/曲率上限/末端細り/プロファイル）
-            for at, dv in ((CTRL_THICK, DEFAULT_EDGE_THICK), (CTRL_CURV, DEFAULT_CURV),
-                           (CTRL_CAP, DEFAULT_CAP), (CTRL_CMIN, DEFAULT_CMIN),
-                           (CTRL_TAPER, 0.0)):
-                if cmds.attributeQuery(at, node=ctrl, exists=True):
-                    try:
-                        cmds.setAttr(ctrl + "." + at, dv)
-                    except Exception:
-                        pass
-            if cmds.attributeQuery(CTRL_PROFILE, node=ctrl, exists=True):
-                try:
-                    cmds.setAttr(ctrl + "." + CTRL_PROFILE, "0:1,1:1", type="string")
-                except Exception:
-                    pass
-            _update_curv_weights(line)
-            self._apply_line_selectable(line, self._lock_select())
+            _, sg = _ensure_shader(self._color)
+            for obj, comps in chains:
+                if len(chains) == 1:
+                    made += 1 if self._make_edge_line(obj, comps, sg) else 0
+                    continue
+                try:     # 分けたときは、作れない 1 本があっても残りは作る
+                    if self._make_edge_line(obj, comps, sg):
+                        made += 1
+                except Exception as exc:
+                    cmds.warning(u"エッジ {} 本の線を作れませんでした: {}".format(len(comps), exc))
             # 生成したエッジラインはアウトライナーで選択状態にしない
             cmds.select(clear=True)
+            # v0.1.60: ツリー更新も同じ Undo に入れる（新しいグループのコントローラーを作るので、
+            # 外にあると Ctrl+Z 1 回で生成が戻らなかった）
+            self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
+        if len(chains) > 1:
+            cmds.warning(u"選んだエッジは一本につながっていないので、{} 本の線に分けて作りました".format(made))
 
-        self.refresh_tree()
+    def _make_edge_line(self, obj, comps, sg):
+        """一本道のエッジ（comps）に沿ってチューブの線を 1 本作り、その線を返す（Undo のまとまりは呼び出し側）。"""
+        thick = DEFAULT_EDGE_THICK     # 新規エッジラインは UI の現在値ではなく初期値で生成する
+        # v0.1.31: <mesh>_outlines/__Edges__ サブグループへ
+        # （v0.1.52: グループ名はパス・ネームスペースを外した名前で作る）
+        mesh_short = _base(obj) if obj else None
+        if mesh_short:
+            grp = self._ensure_sub_group(self._ensure_mesh_group(mesh_short), EDGES_GROUP_NAME)
+        else:
+            grp = self._current_group()
+        cmds.select(comps, r=True)
+        # エッジ → カーブ（履歴付き＝メッシュ変形/移動に追従）
+        curve = cmds.polyToCurve(form=2, degree=1, ch=True)[0]
+        # 細い円プロファイル（実太さは textureDeformer.offset で出す）
+        circ = cmds.circle(radius=EDGE_BASE_RADIUS, normal=(0, 1, 0), ch=True)
+        circ_x = circ[0]
+        # カーブに沿って押し出し → NURBS チューブ
+        surf = cmds.extrude(circ_x, curve, et=2, fixedPath=True, useComponentPivot=1,
+                            useProfileNormal=True, reverseSurfaceIfPathReversed=True,
+                            ch=True)[0]
+        # ポリゴン化（履歴付き）
+        line = cmds.nurbsToPoly(surf, ch=True, polygonType=1, format=2,
+                                uType=3, uNumber=1, vType=3, vNumber=1)[0]
+        # v0.1.60: 名前はシーンのどこにも無いものにする（別のグループの線と同じ名前にしない）
+        line = cmds.rename(line, _unique_name("edgeLine1"))
+        lshape = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True)[0]
+
+        # チューブの法線が内向きだと textureDeformer が内側へ押し込み、offset が基準半径を
+        # 超えるとチューブが反転する。生成直後に外向きか調べ、内向きなら法線反転を履歴に積む
+        # （textureDeformer の前に積むことで、deformer が外向き法線を読んで必ず膨らむ）。
+        if not _tube_normals_outward(lshape, curve):
+            try:
+                cmds.polyNormal(lshape, normalMode=0, ch=True)
+            except Exception:
+                pass
+
+        # hull ラインと同じく textureDeformer で太さ(offset)＋曲率起伏(weightList)を出す
+        td = cmds.textureDeformer(lshape, strength=0, offset=thick, direction="Normal")
+        defm = td[0]
+        handle = None
+        for c in (cmds.listConnections(defm, type="transform") or []):
+            if "textureDeformerHandle" in _short(c):
+                handle = c
+                break
+        if handle is None and len(td) > 1:
+            handle = td[1]
+        self._tuck_handle(handle)
+
+        cmds.sets(lshape, e=True, forceElement=sg)
+        for at in (TAG, EDGE_TAG):
+            if not cmds.attributeQuery(at, node=line, exists=True):
+                cmds.addAttr(line, ln=at, at="bool", dv=True)
+        # 中間ノード（カーブ/円/NURBS面）はラインの子に隠して格納（履歴は保持）
+        for n in (curve, circ_x, surf):
+            if n and cmds.objExists(n):
+                try:
+                    cmds.setAttr(n + ".visibility", 0)
+                    cmds.setAttr(n + ".hiddenInOutliner", 1)
+                    cmds.parent(n, line)
+                except Exception:
+                    pass
+        line = cmds.parent(line, grp)[0]
+        ctrl = _ensure_line_anim(line, thick)
+        # 各項目を初期値で生成（太さ/曲率起伏/曲率上限/末端細り/プロファイル）
+        for at, dv in ((CTRL_THICK, DEFAULT_EDGE_THICK), (CTRL_CURV, DEFAULT_CURV),
+                       (CTRL_CAP, DEFAULT_CAP), (CTRL_CMIN, DEFAULT_CMIN),
+                       (CTRL_TAPER, 0.0)):
+            if cmds.attributeQuery(at, node=ctrl, exists=True):
+                try:
+                    cmds.setAttr(ctrl + "." + at, dv)
+                except Exception:
+                    pass
+        if cmds.attributeQuery(CTRL_PROFILE, node=ctrl, exists=True):
+            try:
+                cmds.setAttr(ctrl + "." + CTRL_PROFILE, "0:1,1:1", type="string")
+            except Exception:
+                pass
+        _update_curv_weights(line)
+        self._apply_line_selectable(line, self._lock_select())
+        return line
 
     # ========== リネーム ==========
     def rename_node(self, node):
@@ -8608,7 +8848,11 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 if ctrl and cmds.objExists(ctrl):
                     try:
                         old_c = _short(ctrl)
-                        new_c = cmds.rename(ctrl, _short(newpath) + CTRL_SUFFIX)
+                        # v0.1.60: 他のコントローラーと同じ名前にしない（太さの計算ノードを名前で探すため）
+                        want = _short(newpath) + CTRL_SUFFIX
+                        if want != old_c:
+                            want = _unique_name(want, _CTRL_NODE_SUFFIXES)
+                        new_c = cmds.rename(ctrl, want)
                         _rename_ctrl_nodes(old_c, _short(new_c))
                     except Exception:
                         pass
@@ -8998,10 +9242,22 @@ class ToonOutlineUI(QtWidgets.QDialog):
             if g:
                 victims.add(g)
             # v0.1.50: エッジ線の専用シェーダと表示切替ノードも片付ける
-            for n2 in (COL_PREFIX + _base(line) + "_SS", COL_PREFIX + _base(line) + "_SG",
-                       _base(line) + "_OG_visRev",
-                       _base(line) + "_OG_traceMul", _base(line) + "_OG_traceBlend"):   # v0.1.53
-                if cmds.objExists(n2):
+            # v0.1.60: 名前で探すだけでなく、つながっている物・割り当てている物も拾う。
+            # 別の線も使っている物（同じ名前の線のシェーダなど）は消さない
+            cands = [COL_PREFIX + _base(line) + "_SS", COL_PREFIX + _base(line) + "_SG",
+                     _base(line) + "_OG_visRev",
+                     _base(line) + "_OG_traceMul", _base(line) + "_OG_traceBlend"]   # v0.1.53
+            sh = _tube_shape(line)
+            for sg0 in (cmds.listConnections(sh, type="shadingEngine") or []) if sh else []:
+                if _short(sg0).split(":")[-1].startswith(COL_PREFIX):
+                    cands.append(sg0)
+                    cands.extend(cmds.listConnections(sg0 + ".surfaceShader") or [])
+            for at, typ in ((LN_COLOR, "surfaceShader"), (LN_COLOR, "blendColors"),
+                            (LN_SHOW_VIS, "reverse"), (LN_TRACE_RAW, "multiplyDivide")):
+                if _attr_exists(line, at):
+                    cands.extend(cmds.listConnections(line + "." + at, s=False, d=True, type=typ) or [])
+            for n2 in cands:
+                if cmds.objExists(n2) and not _used_by_other_line(n2, line):
                     victims.add(n2)
 
         victims = set(nodes)
