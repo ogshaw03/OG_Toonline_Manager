@@ -360,7 +360,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.62"
+__version__ = "0.1.63"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -5840,11 +5840,68 @@ class _RampWidget(QtWidgets.QWidget):
 _TREE_KEY_ROLE = int(QtCore.Qt.UserRole) + 1
 
 
+def _evt_pos(event):
+    """マウス・ドロップのイベントの位置（PySide6 は position()、PySide2 は pos()）。"""
+    try:
+        return event.position().toPoint()
+    except AttributeError:
+        return event.pos()
+
+
 class _OutlineTree(QtWidgets.QTreeWidget):
-    """ライン→グループのドラッグ&ドロップ移動に対応したツリー。"""
+    """ライン→グループのドラッグ&ドロップ移動に対応したツリー。
+    v0.1.63: 中ボタンのドラッグでも動かせる（Maya のアウトライナーと同じ）。中ボタンならグループも動かせる
+    （別のグループに落とすとその中へ、空白に落とすと一番上へ）。左ボタンのドラッグは今までどおり線だけ。"""
     def __init__(self, ui, parent=None):
         super(_OutlineTree, self).__init__(parent)
         self.ui = ui
+        self._mid_press = None      # 中ボタンで押した (位置, 項目)
+        self._drag_mid = False      # いまのドラッグは中ボタンで始めたか
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            pos = _evt_pos(event)
+            it = self.itemAt(pos)
+            if it is not None and not it.isSelected():
+                self.setCurrentItem(it)     # 選んでいない項目を掴んだら、それだけを選び直す
+            self._mid_press = (pos, it)
+            event.accept()
+            return
+        self._mid_press = None
+        super(_OutlineTree, self).mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._mid_press is not None and (event.buttons() & QtCore.Qt.MiddleButton):
+            pos0, it = self._mid_press
+            if it is not None and \
+                    (_evt_pos(event) - pos0).manhattanLength() >= QtWidgets.QApplication.startDragDistance():
+                self._mid_press = None
+                self._start_mid_drag()
+            event.accept()
+            return
+        super(_OutlineTree, self).mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            self._mid_press = None
+            event.accept()
+            return
+        super(_OutlineTree, self).mouseReleaseEvent(event)
+
+    def _start_mid_drag(self):
+        """中ボタンのドラッグ。グループ項目は左ボタンでは掴めない設定（範囲選択のつもりで動かさないため）
+        なので、Qt の startDrag は使わず自分で QDrag を作る。落とした後の処理は dropEvent。"""
+        items = self.selectedItems()
+        if not items:
+            return
+        drag = QtGui.QDrag(self)
+        drag.setMimeData(self.mimeData(items))
+        run = getattr(drag, "exec_", None) or getattr(drag, "exec")
+        self._drag_mid = True
+        try:
+            run(QtCore.Qt.MoveAction)
+        finally:
+            self._drag_mid = False
 
     def keyPressEvent(self, event):
         if event.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
@@ -5855,23 +5912,35 @@ class _OutlineTree(QtWidgets.QTreeWidget):
 
     def dropEvent(self, event):
         # ドロップ先のグループを解決し、選択ライン群を Maya 側で親子付けし直す。
-        try:
-            pos = event.position().toPoint()   # PySide6
-        except AttributeError:
-            pos = event.pos()                  # PySide2
-        target = self.itemAt(pos)
+        target = self.itemAt(_evt_pos(event))
         group = self.ui._group_of_item(target)
         lines = self.ui._selected_lines()
+        # v0.1.63: 中ボタンのドラッグならグループも動かす
+        groups = [n for n in self.ui._selected_nodes()
+                  if cmds.attributeQuery(GROUP_TAG, node=n, exists=True)] if self._drag_mid else []
         # Qt 既定の InternalMove に任せると、Move を accept した時点で startDrag が
         # ソース項目を削除する。空白にドロップ（移動先なし）すると再構築されないまま
         # 項目が消えるため、既定の移動は行わせず必ず IgnoreAction にして、
         # 親子付けは Maya 側で行い refresh_tree でツリーを作り直す。
         event.setDropAction(QtCore.Qt.IgnoreAction)
         event.ignore()
-        if group and lines:
-            self.ui._move_lines_to(lines, group)   # 内部で refresh_tree
+        # v0.1.63: 移動と一覧の作り直しはドロップの処理が終わってから（次のイベントループ）。
+        # ドロップを受けている最中に一覧を作り直す（tree.clear）と、Qt の中で止まることがあった（Maya 2024）。
+        ui = self.ui
+        if groups:
+            job = lambda: ui._move_groups_to(groups, group, lines)   # 内部で refresh_tree
+        elif group and lines:
+            job = lambda: ui._move_lines_to(lines, group)            # 内部で refresh_tree
         else:
-            self.ui.refresh_tree()                 # 空白等への無効ドロップは元の状態へ復元
+            job = ui.refresh_tree                  # 空白等への無効ドロップは元の状態へ復元
+
+        def _run():
+            try:
+                if _qt_valid(self):     # ウィンドウを閉じたあとなら何もしない
+                    job()
+            except Exception:
+                pass
+        QtCore.QTimer.singleShot(0, _run)
 
 
 # v0.1.58: ライン一覧の高さ。一覧のすぐ下のつまみ（_ListResizeGrip）で変え、Maya の設定（optionVar）に
@@ -9412,6 +9481,56 @@ class ToonOutlineUI(QtWidgets.QDialog):
             self.refresh_tree()
         finally:
             cmds.undoInfo(closeChunk=True)
+
+    def _move_groups_to(self, groups, target, lines=()):
+        """v0.1.63: 中ボタンのドラッグでグループを別のグループの中へ（target が None＝空白に落としたら
+        一番上＝Outline_grp の直下へ）。一緒に選んでいた線は、落とし先がグループなら移す。
+        自分の中へ・クリース等の自動のグループ・リファレンスのグループは動かさない。Undo 1 回。"""
+        auto = (CREASES_GROUP_NAME, MATBOUND_GROUP_NAME, EDGES_GROUP_NAME)
+        # クリース等の自動のグループに落としたら、その親（メッシュのグループ）へ入れる
+        if target is not None and cmds.objExists(target) and _short(target) in auto:
+            par = cmds.listRelatives(target, parent=True, f=True) or []
+            target = par[0] if par and cmds.attributeQuery(GROUP_TAG, node=par[0], exists=True) else None
+        dest = target or self._find_line_holder()
+        if not dest or not cmds.objExists(dest) or (target is not None and _is_foreign(target)):
+            if target is not None and _is_foreign(target):
+                cmds.warning(u"リファレンスしたキャラのグループの中へは入れられません")
+            self.refresh_tree()
+            return
+        dest_l = _full(dest)
+        movable, skipped = [], []
+        for g in groups:
+            gl = _full(g)
+            if _is_foreign(gl) or _short(gl) in auto or dest_l == gl or dest_l.startswith(gl + "|"):
+                skipped.append(_short(gl))
+                continue
+            if (cmds.listRelatives(gl, parent=True, f=True) or [None])[0] != dest_l:
+                movable.append(gl)
+        # 線は、動かすグループの中にある物は一緒に動くので個別には動かさない
+        move_lines = []
+        if target is not None:
+            for ln in lines or []:
+                lp = _full(ln)
+                if _is_foreign(lp) or any(lp.startswith(g + "|") for g in movable):
+                    continue
+                if (cmds.listRelatives(lp, parent=True, f=True) or [None])[0] != dest_l:
+                    move_lines.append(lp)
+        if movable or move_lines:
+            cmds.undoInfo(openChunk=True)
+            try:
+                for n in move_lines + movable:
+                    try:
+                        cmds.parent(n, dest_l)
+                    except Exception:
+                        pass
+                self.refresh_tree()     # コントローラー・倍率のつなぎ直しも同じ Undo に
+            finally:
+                cmds.undoInfo(closeChunk=True)
+        else:
+            self.refresh_tree()
+        if skipped:
+            cmds.warning(u"動かせないグループがありました（自分の中・クリース等の自動のグループ・"
+                         u"リファレンス）: " + u", ".join(skipped))
 
     # ========== グループ管理 ==========
     def new_group(self):
