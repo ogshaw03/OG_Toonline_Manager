@@ -230,6 +230,8 @@ SCRN_THICK_WORLD = "thickWorld"        # SCRN/フレネルのシェーダの uni
 # v0.1.57: 線用メッシュの法線を形どおりにするノード（元メッシュの法線を編集していても輪郭は形で出す）
 GEO_NRM_MARK = "ogGeoNormals"          # ロック解除・全辺なめらかのノードに付ける目印（bool）
 GEO_NRM_LINK = "ogGeoNormalsNode"      # ライン → deformer の入力につないだノード（message）
+# v0.1.62: 線を元の物に重ねる行列のノード（multMatrix / decomposeMatrix）に付ける目印（bool）
+FOLLOW_MARK = "ogFollowMatrix"
 ROOT_HIDDEN_ON = "toonHiddenOn"        # シーン全体で隠れ線を描くか（ROOT の属性、既定 ON）
 HIDDEN_DEPTH_TOL = 0.002               # 隠れ線の前後判定に使う相対深度の許容差
 # v0.1.49: ブラシ（SCRN シェーダの uniform 名と、ラインごと・レイヤーごとの属性名）
@@ -358,7 +360,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.61"
+__version__ = "0.1.62"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -4044,6 +4046,30 @@ def _source_meshes_of(lines):
     return srcs
 
 
+def _layer_holdout_meshes(lines, extra=()):
+    """v0.1.62: レイヤーで背景色（useBackground＝奥行きだけ書く）にするメッシュ。
+    線の元メッシュ・extra（隠れ線の紐づけ先など）に加えて、シーンのほかのメッシュも全部入れる。
+    前は「選択からレンダーレイヤー」が線の元メッシュしか入れず、ほかのメッシュはそのレイヤーに写らなかった
+    （髪の線だけのレイヤーで顔が無い扱いになり、顔の後ろに回った髪の線まで見えた）。ツールの線は入れない。"""
+    out = []
+    seen = set()
+
+    def _add(t):
+        t = _full(t)
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    for t in _source_meshes_of(lines):
+        _add(t)
+    for t in extra:
+        _add(t)
+    for s in cmds.ls(type="mesh", long=True, ni=True) or []:
+        par = cmds.listRelatives(s, parent=True, f=True) or []
+        if par and not _is_toon_node(par[0]):
+            _add(par[0])
+    return out
+
+
 def _sanitize_layer_name(name):
     """Render Setup レイヤー名を Maya のノード名規則に正規化（英数/アンダースコアのみ）。"""
     import re
@@ -4088,10 +4114,11 @@ def create_outline_render_layer(name, lines, src_meshes):
     layer = rs.createRenderLayer(name)
 
     # --- ライン include ---
+    # v0.1.62: フルパスで入れる（短い名前だと、別のグループの同じ名前の物まで入るおそれがあった）
     c_lines = layer.createCollection(name + "_lines")
     sel = c_lines.getSelector()
     try:
-        sel.staticSelection.set([_short(ln) for ln in lines])
+        sel.staticSelection.set([_full(ln) for ln in lines])
     except Exception:
         sel.staticSelection.set(list(lines))
 
@@ -4100,7 +4127,7 @@ def create_outline_render_layer(name, lines, src_meshes):
         c_src = layer.createCollection(name + "_src")
         sel2 = c_src.getSelector()
         try:
-            sel2.staticSelection.set([_short(m) for m in src_meshes])
+            sel2.staticSelection.set([_full(m) for m in src_meshes])
         except Exception:
             sel2.staticSelection.set(list(src_meshes))
 
@@ -4285,16 +4312,11 @@ def create_hidden_only_layer(lines, name=None):
     lines = [ln for ln in lines or [] if _is_detail_line(ln)]
     if not lines:
         raise RuntimeError("スクリーン輪郭・エッジ線・クリース線のラインがありません")
-    holdouts = list(_source_meshes_of(lines))
+    occ = []
     for ln in lines:
-        for o in _mesh_transforms_under(_line_occluders(ln)):
-            if o not in holdouts:
-                holdouts.append(o)
+        occ.extend(_mesh_transforms_under(_line_occluders(ln)))
     # 他のメッシュも深度だけ書かせる（手前の物が隠れ線を正しく遮る＝本番の絵と合成で一致する）
-    for s in cmds.ls(type="mesh", long=True, ni=True) or []:
-        par = cmds.listRelatives(s, parent=True, f=True) or []
-        if par and par[0] not in holdouts and not _is_toon_node(par[0]):
-            holdouts.append(par[0])
+    holdouts = _layer_holdout_meshes(lines, occ)
     lname = create_outline_render_layer(name or (_short(lines[0]) + "_hidden"), lines, holdouts)
     _rs_switch(lname)
     for ln in lines:
@@ -4305,10 +4327,107 @@ def create_hidden_only_layer(lines, name=None):
     return lname
 
 
+_FOLLOW_SKIP = set()    # 行列での追従に切り替えられなかったライン（_ukey）。ツリー更新のたびに試さない
+_FOLLOW_PIVOT_ATTRS = ("rotatePivot", "scalePivot", "rotatePivotTranslate", "scalePivotTranslate",
+                       "rotateAxis")
+
+
+def _follow_nodes(line):
+    """v0.1.62: ラインを元に重ねている行列のノード [decomposeMatrix, multMatrix]（無ければ []）。"""
+    try:
+        dm = (cmds.listConnections(line + ".translate", s=True, d=False, type="decomposeMatrix") or [None])[0]
+    except Exception:
+        dm = None
+    if not dm or not _attr_exists(dm, FOLLOW_MARK):
+        return []
+    out = [dm]
+    mm = (cmds.listConnections(dm + ".inputMatrix", s=True, d=False, type="multMatrix") or [None])[0]
+    if mm and _attr_exists(mm, FOLLOW_MARK):
+        out.append(mm)
+    return out
+
+
+def _follow_mismatch(line, src):
+    """ラインと元のワールド行列の差（行列の要素の差の最大を、元の大きさで割った値）。"""
+    try:
+        def wm(n):
+            sl = om2.MSelectionList()
+            sl.add(n)
+            return sl.getDagPath(0).inclusiveMatrix()
+        a, b = wm(line), wm(src)
+        d = max(abs(a.getElement(r, c) - b.getElement(r, c)) for r in range(4) for c in range(4))
+        s = max(1.0, max(abs(b.getElement(r, c)) for r in range(4) for c in range(4)))
+        return d / s
+    except Exception:
+        return 0.0
+
+
+_MATRIX_NODES_OK = [False]
+
+
+def _matrix_nodes_ok():
+    """decomposeMatrix（matrixNodes プラグイン）が使えるか（一度使えたら覚える）。"""
+    if _MATRIX_NODES_OK[0]:
+        return True
+    try:
+        if "decomposeMatrix" not in (cmds.allNodeTypes() or []):
+            cmds.loadPlugin("matrixNodes", quiet=True)
+        _MATRIX_NODES_OK[0] = "decomposeMatrix" in (cmds.allNodeTypes() or [])
+    except Exception:
+        _MATRIX_NODES_OK[0] = False
+    return _MATRIX_NODES_OK[0]
+
+
+def _follow_by_matrix(node, src):
+    """v0.1.62: node（線）のワールド行列を元 src のワールド行列にそのまま合わせる
+    （src.worldMatrix × node.parentInverseMatrix → decomposeMatrix → 移動/回転/スケール/せん断）。
+    parentConstraint + scaleConstraint は回転とスケールを別々に分解するため、親が鏡像（スケール -1）や
+    せん断（不均一スケールの親の下で回した物）のとき組み合わせが合わず、線が元と違う所（鏡像の顔の右目なら
+    上下逆さま＝床の下）に出ていた。行列を 1 つの分解で戻すので鏡像・せん断でも元と同じになり、
+    親（ライングループ）を動かしたり付け替えたりしても合ったまま。成功したら True。"""
+    if not _matrix_nodes_ok():
+        return False
+    node_l = (cmds.ls(node, long=True) or [node])[0]
+    # 前のやり方の拘束を外す（値は下で接続が上書きする）
+    for c in cmds.listRelatives(node_l, type="constraint", f=True) or []:
+        try:
+            cmds.delete(c)
+        except Exception:
+            pass
+    base = _base(node_l)
+    mm = cmds.createNode("multMatrix", name=_unique_name(base + "_OG_followMM"))
+    dm = cmds.createNode("decomposeMatrix", name=_unique_name(base + "_OG_followDM"))
+    for n in (mm, dm):
+        cmds.addAttr(n, ln=FOLLOW_MARK, at="bool", dv=True)
+    cmds.connectAttr(src + ".worldMatrix[0]", mm + ".matrixIn[0]", f=True)
+    cmds.connectAttr(node_l + ".parentInverseMatrix[0]", mm + ".matrixIn[1]", f=True)
+    cmds.connectAttr(mm + ".matrixSum", dm + ".inputMatrix", f=True)
+    cmds.connectAttr(node_l + ".rotateOrder", dm + ".inputRotateOrder", f=True)
+    # 複製で元のピボット・回転軸がコピーされている。行列をそのまま戻すため 0 にする
+    for at in _FOLLOW_PIVOT_ATTRS:
+        try:
+            cur = cmds.getAttr(node_l + "." + at)[0]
+            if any(abs(float(v)) > 1e-12 for v in cur):
+                cmds.setAttr(node_l + "." + at, 0.0, 0.0, 0.0)
+        except Exception:
+            pass
+    for o, i in (("outputTranslate", "translate"), ("outputRotate", "rotate"),
+                 ("outputScale", "scale"), ("outputShear", "shear")):
+        for ax in ("", "X", "Y", "Z") if i != "shear" else ("", "XY", "XZ", "YZ"):
+            try:
+                cmds.setAttr(node_l + "." + i + ax, lock=False)
+            except Exception:
+                pass
+        cmds.connectAttr(dm + "." + o, node_l + "." + i, f=True)
+    return True
+
+
 def _ensure_follow(line):
-    """元オブジェクトのトランスフォーム移動にラインを追従させる（parent/scale 拘束）。
-    outMesh は変形のみ追従するので、移動/回転/スケールは拘束で合わせる。"""
-    if cmds.listConnections(line + ".translateX", s=True, d=False, type="parentConstraint"):
+    """元オブジェクトのトランスフォーム移動にラインを追従させる。
+    outMesh は変形のみ追従するので、移動/回転/スケールは元のワールド行列で合わせる。
+    v0.1.62: 新しい線は行列で追従（_follow_by_matrix）。前の版の拘束の線は、元と重なっていない
+    （親が鏡像・せん断）ときだけ行列に切り替える（重なっている線はそのまま＝開いただけでシーンを変えない）。"""
+    if _follow_nodes(line):
         return
     srcsh = _line_src_shape(line)
     if not srcsh:
@@ -4317,11 +4436,54 @@ def _ensure_follow(line):
     if not par:
         return
     src = par[0]
+    line_l = (cmds.ls(line, long=True) or [line])[0]
+    if src == line_l:
+        return      # 変形追従の無い静的な線（入力が自分の中間シェイプ）
+    has_cns = bool(cmds.listConnections(line + ".translateX", s=True, d=False, type="parentConstraint"))
+    key = _ukey(line)
+    if has_cns:
+        if key in _FOLLOW_SKIP or _follow_mismatch(line_l, src) < 1e-4:
+            return
+        # 前の版で作った線で、元と重なっていない → 行列へ切り替え（Undo 1 回）
+        cmds.undoInfo(openChunk=True)
+        try:
+            ok = _follow_by_matrix(line_l, src)
+        except Exception:
+            ok = False
+        finally:
+            cmds.undoInfo(closeChunk=True)
+        if not ok:
+            _FOLLOW_SKIP.add(key)
+        return
+    try:
+        if _follow_by_matrix(line_l, src):
+            return
+    except Exception:
+        pass
+    # decomposeMatrix が使えない古い Maya: 前のやり方（鏡像・せん断では重ならない）
     try:
         cmds.parentConstraint(src, line, maintainOffset=False)
         cmds.scaleConstraint(src, line, maintainOffset=False)
     except Exception:
         pass
+
+
+def _cleanup_orphan_follow():
+    """v0.1.62: 線が消えて行き先の無くなった追従用の行列ノードを片付ける。"""
+    for t in ("decomposeMatrix", "multMatrix"):
+        for n in cmds.ls(type=t) or []:
+            if not cmds.objExists(n) or not _attr_exists(n, FOLLOW_MARK):
+                continue
+            try:
+                if cmds.referenceQuery(n, isNodeReferenced=True):
+                    continue
+            except Exception:
+                pass
+            if not (cmds.listConnections(n, s=False, d=True) or []):
+                try:
+                    cmds.delete(n)
+                except Exception:
+                    pass
 
 
 def _mask_of(line):
@@ -5674,6 +5836,10 @@ class _RampWidget(QtWidgets.QWidget):
             self.dragFinished.emit()
 
 
+# v0.1.62: 一覧の項目に入れておく「開閉を覚えるキー」（グループ・見出しのノードの _ukey）のロール
+_TREE_KEY_ROLE = int(QtCore.Qt.UserRole) + 1
+
+
 class _OutlineTree(QtWidgets.QTreeWidget):
     """ライン→グループのドラッグ&ドロップ移動に対応したツリー。"""
     def __init__(self, ui, parent=None):
@@ -6482,9 +6648,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
         self.btn_render_layer = QtWidgets.QPushButton("選択からレンダーレイヤー")
         self.btn_render_layer.setToolTip(
             "ツリーで選んだライン（グループを選ぶと配下の全ライン）だけが見える\n"
-            "Render Setup レイヤーを作る。元メッシュは useBackground で透明化し\n"
-            "線は Outline グループから include。Hardware 2.0 プレイブラスト用。\n"
-            "作成時にレイヤー名を入力。既存名と被れば自動連番。")
+            "Render Setup レイヤーを作る。メッシュ（元メッシュもほかのメッシュも）は\n"
+            "背景色（useBackground）にして奥行きだけ書くので、物の後ろに回った線は隠れる。\n"
+            "Hardware 2.0 プレイブラスト用。作成時にレイヤー名を入力。既存名と被れば自動連番。")
         self.btn_render_layer.clicked.connect(self.create_render_layer_from_selection)
         sec_admin.add_widget(self.btn_render_layer)
 
@@ -7306,6 +7472,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
         gi = QtWidgets.QTreeWidgetItem([label, "", ""])
         if group_node:
             gi.setData(0, QtCore.Qt.UserRole, group_node)
+            gi.setData(0, _TREE_KEY_ROLE, _ukey(group_node))   # v0.1.62: 開閉を覚えるキー
             # グループ: チェック可・ドロップ可・自身はドラッグ不可
             gi.setFlags((gi.flags() | QtCore.Qt.ItemIsUserCheckable
                          | QtCore.Qt.ItemIsDropEnabled) & ~QtCore.Qt.ItemIsDragEnabled)
@@ -7366,6 +7533,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
             is_ref = False
         ri = QtWidgets.QTreeWidgetItem([u"{0}（{1}）".format(ns, u"リファレンス" if is_ref else u"名前空間"), "", ""])
         ri.setData(0, QtCore.Qt.UserRole, root)
+        ri.setData(0, _TREE_KEY_ROLE, _ukey(root))   # v0.1.62: 開閉を覚えるキー
         ri.setFlags(ri.flags() & ~QtCore.Qt.ItemIsUserCheckable & ~QtCore.Qt.ItemIsDragEnabled
                     & ~QtCore.Qt.ItemIsDropEnabled)
         ri.setToolTip(0, u"{0}\nアセット側で作った線です。太さ・曲率・色・キー・ライン詳細設定は"
@@ -7386,6 +7554,64 @@ class ToonOutlineUI(QtWidgets.QDialog):
         ri.setExpanded(True)
         return ri
 
+    def _tree_item_key(self, it):
+        """v0.1.62: 一覧の項目のキー（グループ・見出しはノードの _ukey＝名前を変えても同じ。
+        未分類など、ノードの無い項目は見出し名＋親のキー）。
+        項目を作るときに _TREE_KEY_ROLE に入れておいた値を使う（名前を変えたあとは、項目が持っている
+        古いパスではノードを引けないため）。"""
+        k = it.data(0, _TREE_KEY_ROLE)
+        if k:
+            return k
+        n = it.data(0, QtCore.Qt.UserRole)
+        try:
+            if n and cmds.objExists(n):
+                return _ukey(n)
+        except Exception:
+            pass
+        par = it.parent()
+        return u"label:" + it.text(0) + u"@" + (self._tree_item_key(par) if par is not None else u"")
+
+    def _tree_view_state(self):
+        """v0.1.62: 一覧を作り直す前の状態（閉じているグループのキーと、縦のスクロール位置）。
+        作り直すとグループが全部開き、先頭に戻っていた（グループを作る・消すたびに）。"""
+        closed = set()
+
+        def walk(it):
+            for i in range(it.childCount()):
+                ch = it.child(i)
+                if ch.childCount():
+                    if not ch.isExpanded():
+                        closed.add(self._tree_item_key(ch))
+                    walk(ch)
+        try:
+            walk(self.tree.invisibleRootItem())
+            scroll = self.tree.verticalScrollBar().value()
+        except Exception:
+            scroll = 0
+        return closed, scroll
+
+    def _restore_tree_view_state(self, state):
+        closed, scroll = state
+        if closed:
+            def walk(it):
+                for i in range(it.childCount()):
+                    ch = it.child(i)
+                    if ch.childCount():
+                        if self._tree_item_key(ch) in closed:
+                            ch.setExpanded(False)
+                        walk(ch)
+            walk(self.tree.invisibleRootItem())
+        if scroll:
+            self._set_tree_scroll(scroll)
+            # 項目の並びが決まるのは次のイベントループなので、そこでもう一度合わせる
+            QtCore.QTimer.singleShot(0, lambda: self._set_tree_scroll(scroll))
+
+    def _set_tree_scroll(self, value):
+        try:
+            self.tree.verticalScrollBar().setValue(value)
+        except Exception:
+            pass        # ウィンドウを閉じたあと
+
     def refresh_tree(self):
         # v0.1.46: 既存 SCRN ラインを現行シェーダ＋見え方属性へ揃え、隠れ線の紐づけを読み直す
         try:
@@ -7397,6 +7623,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
             _prune_curv_jobs()      # v0.1.52: もう無い（Undo でも戻らない）ラインの曲率ジョブを片付ける
         except Exception:
             pass
+        view_state = self._tree_view_state()   # v0.1.62: 閉じていたグループ・スクロール位置を戻す
         self._populating = True
         self.tree.clear()
         self._src_to_lines = {}
@@ -7428,6 +7655,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
         lock = self._lock_select()
         for line in self._all_lines():
             self._apply_line_selectable(line, lock)
+        try:
+            self._restore_tree_view_state(view_state)
+        except Exception:
+            pass
         self._populating = False
         self._refresh_group_combo()
         # 既存シーンに隙間埋めがあればカメラ追従を起動（再取得/再起動時）
@@ -8317,8 +8548,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
         except Exception:
             pass
         try:
-            cmds.parentConstraint(srcT, b, maintainOffset=False)
-            cmds.scaleConstraint(srcT, b, maintainOffset=False)
+            # v0.1.62: 行列で元に重ねる（親が鏡像・せん断でも重なる）。使えない古い Maya は拘束
+            if not _follow_by_matrix(b, srcT):
+                cmds.parentConstraint(srcT, b, maintainOffset=False)
+                cmds.scaleConstraint(srcT, b, maintainOffset=False)
         except Exception:
             pass
         # offset = A の太さ（押し出した頂点が A の頂点位置に届く）
@@ -9272,7 +9505,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
         lines = _collect_lines_from_selection(nodes)
         if not lines:
             cmds.warning("選択にラインが含まれていません（グループが空の可能性）"); return
-        srcs = _source_meshes_of(lines)
+        # v0.1.62: 線の元メッシュだけでなく、シーンのほかのメッシュも背景色（奥行きだけ）にする
+        # （入れないとそのレイヤーに写らず、顔の後ろに回った髪の線まで見えていた）
+        srcs = _layer_holdout_meshes(lines)
 
         # デフォルト名: 単一グループ選択→そのグループ名、単一ラインなら ライン名、
         # 複数なら "outlines"
@@ -9305,7 +9540,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
             cmds.undoInfo(closeChunk=True)
         try:
             cmds.inViewMessage(amg=u'レンダーレイヤー <hl>' + final_name + u'</hl> を作成（線 '
-                               + str(len(lines)) + u' 本 / 元メッシュ ' + str(len(srcs)) + u' 個）',
+                               + str(len(lines)) + u' 本 / 背景色にしたメッシュ ' + str(len(srcs)) + u' 個）',
                                pos='topCenter', fade=True)
         except Exception:
             pass
@@ -9342,6 +9577,8 @@ class ToonOutlineUI(QtWidgets.QDialog):
                     victims.add(sg)
             for gn in _geo_nrm_nodes(line):   # v0.1.57: 形どおりの法線用ノード
                 victims.add(gn)
+            for fn_ in _follow_nodes(line):     # v0.1.62: 元に重ねる行列のノード
+                victims.add(fn_)
             # 重なりマスク本体（別ホルダー）と膨らみ乗算ノードもラインと一緒に削除する
             m = _mask_of(line)
             if m:
@@ -9353,6 +9590,8 @@ class ToonOutlineUI(QtWidgets.QDialog):
             g = _gapfill_of(line)
             if g:
                 victims.add(g)
+                for fn_ in _follow_nodes(g):
+                    victims.add(fn_)
             # v0.1.50: エッジ線の専用シェーダと表示切替ノードも片付ける
             # v0.1.60: 名前で探すだけでなく、つながっている物・割り当てている物も拾う。
             # 別の線も使っている物（同じ名前の線のシェーダなど）は消さない
@@ -9390,6 +9629,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
             self._cleanup_orphan_handles()
             self._cleanup_orphan_ctrls()
             _cleanup_orphan_geo_nrm()
+            _cleanup_orphan_follow()
             if cmds.objExists(LINE_HOLDER) and not (cmds.listRelatives(LINE_HOLDER, c=True) or []):
                 cmds.delete(LINE_HOLDER)
             if cmds.objExists(MASK_HOLDER) and not (cmds.listRelatives(MASK_HOLDER, c=True) or []):
