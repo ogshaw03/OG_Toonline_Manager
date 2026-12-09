@@ -931,9 +931,9 @@ v0.1.64 の検証中に見つけた（前からあった）: スキンで曲が�
      ※ 円の中心も始点につなぐ案は、fixedPath の押し出しで位置が二重にずれる（半径 6〜10）ので不可。
      `useComponentPivot` / `reverseSurfaceIfPathReversed` / `useProfileNormal` の組み合わせを総当たりしても、
      スムースメッシュプレビュー ON の曲がった中心線では 12 本中 2 本が入れ替わった。
-  2. **面の向きの符号を毎フレーム測って太さに掛ける**（`_build_tube_sign`）。中心線の 5 か所（0.1〜0.9）で、
-     pointOnCurveInfo の点 → closestPointOnMesh（太さの前の形＝nurbsTessellate の出口）→ 法線と（点 − 中心線の点）の
-     内積（vectorProduct）を plusMinusAverage で足し、condition で ±1。`_ensure_thickness_chain` のエッジ線の分岐で
+  2. **面の向きの符号を毎フレーム測って太さに掛ける**（`_build_tube_sign`）。5 か所の（面の点 − 中心線の一番近い点）と
+     面の法線の内積を plusMinusAverage で足し、condition で ±1（v0.1.65 は closestPointOnMesh で測っていたが重かった。
+     v0.1.66 から押し出した NURBS の面で測る。下の「v0.1.66: 測り方を軽くした」）。`_ensure_thickness_chain` のエッジ線の分岐で
      `<ctrl>_thkSign`（multDoubleLinear）を `_thkScale` と offset の間に入れる。線 → condition は `TUBE_SIGN_LINK`、
      測るノードには目印 `TUBE_SIGN_MARK`（削除時に `_gather` が `_tube_sign_nodes` で巻き込む）。
      1 か所だけで測ると、急に曲がる所でチューブの面が局所的にねじれている線（利用者のシーンの edgeLine5）で逆の答えに
@@ -941,6 +941,20 @@ v0.1.64 の検証中に見つけた（前からあった）: スキンで曲が�
   前の版の線は `fix_tube_profiles`（ツリー更新、全部で Undo 1 回）が 1・2 を入れ、生成時に入れた polyNormal を止める
   （nodeState=1）。利用者のシーンで、急に曲がる所が 3 割ほど細くなる線が 1〜2 本残る（押し出しの面そのものが
   折れている所。保存されていた状態でも別の線に同じ種類の細りがあった）。
+- **v0.1.66: 測り方を軽くした**。closestPointOnMesh（ポリゴンのチューブに一番近い点）× 5 はチューブが動くたびに
+  探索の下ごしらえをし直すので、利用者のシーンでキャラを動かすと、エッジ線 30 本の計算が 1 フレーム 124ms → 434ms に
+  なっていた（利用者が「重くなった」と気づいた）。押し出した NURBS の面の点と法線（pointOnSurfaceInfo、u・v とも
+  0.1〜0.9 の対角 5 か所）と、中心線の一番近い点（nearestPointOnCurve）からの向きの内積（vectorProduct、正規化）に
+  変えて 112〜132ms（v0.1.63 と同じ）。面の法線の向きとポリゴンのチューブの向きは、曲がる箱・回る箱の 40 本 × 10 フレーム
+  （スムースメッシュプレビュー ON/OFF）すべてで一致した（`probe_sign.py`）。重さは mayapy で、キャラの一番上のグループに
+  移動のキーを打ってフレームを進め、線の形を取る時間で測る（`probe_play_cost.py`。動きが無いシーンでは差が出ない）。
+- **v0.1.66: Maya 2023 で固まる件**（下の「検証で踏んだこと」）は Maya の並列評価の不具合だった。ツールを使わず
+  polyToCurve → circle → extrude → nurbsToPoly だけ作っても固まり、polyEdgeToCurve の conformToSmoothMeshPreview を
+  OFF にする・評価マネージャーを DG（off）にすると固まらない。`_guard_edge_curve_eval` が Maya 2023 以前で
+  `evaluationManager("polyEdgeToCurve", nodeTypeGloballySerialize=True)`（このノードの計算中はほかを並列に動かさない）を
+  入れる（モジュールの読み込み＝Maya 起動時の boot・show・エッジ線を作るとき）。並列評価のままで固まらなくなった。
+  conformToSmoothMeshPreview を OFF にする案は、線がなめらかにした面から浮く（利用者のシーンで最大 1.4）ので不可。
+  ※ 検証用の Maya の評価モード（DG/parallel）は環境設定に残る。切り分けで変えたら次の起動で必ず戻す。
 - **検証で踏んだこと**: 背面の GUI Maya 2023 を OpenGL（MAYA_VP2_DEVICE_OVERRIDE なし）で起動し、スムースメッシュ
   プレビュー ON の箱にエッジ線を作ると、Maya がプロセスごと固まって外から終了もできなくなった（3 回、各 1.7GB 残る）。
   利用者のシーンは DirectX 11（dx11Shader だけ）なので、2023 の確認は **必ず VirtualDeviceDx11 で**起動する。

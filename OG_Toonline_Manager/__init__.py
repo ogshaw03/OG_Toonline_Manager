@@ -365,7 +365,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.65"
+__version__ = "0.1.66"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -4691,6 +4691,7 @@ def _repair_mesh_line(line, src_tr):
 def _tube_pipeline(comps):
     """エッジ（一本道）→ polyToCurve（履歴付き＝元の変形・移動に追従）→ 細い円 → extrude → nurbsToPoly。
     戻り値 (カーブ, 円, NURBS 面, ポリゴンの transform)。"""
+    _guard_edge_curve_eval()
     cmds.select(comps, r=True)
     curve = cmds.polyToCurve(form=2, degree=1, ch=True)[0]
     circ_x, circ_mk = cmds.circle(radius=EDGE_BASE_RADIUS, normal=(0, 1, 0), ch=True)[:2]
@@ -4747,13 +4748,17 @@ def _build_tube_sign(line, curve, tess):
     """v0.1.64: チューブの面が外向きなら +1・内向きなら -1 を毎フレーム出す condition を作り、線につなぐ。
     押し出しの面の裏表は中心線の向きが変わると途中のフレームで入れ替わる（断面の円を中心線の接線に向けても、
     スムースメッシュプレビューで曲がった中心線では残った）ので、太さ（textureDeformer.offset）にこの符号を掛けて
-    いつも外へ膨らませる（_ensure_thickness_chain）。測り方: 中心線の 5 か所それぞれで、その点に一番近いチューブ
-    （太さの前の形＝nurbsTessellate の出口）の点の法線と、中心線からその点への向きの内積を足した値の符号
-    （急に曲がる所ではチューブの面が局所的にねじれるので、1 か所だと逆の答えになることがあった）。"""
+    いつも外へ膨らませる（_ensure_thickness_chain）。測り方: 押し出した NURBS の面の 5 か所（u・v とも 0.1〜0.9）で、
+    面の点の法線（pointOnSurfaceInfo）と、中心線の一番近い点（nearestPointOnCurve）からその点への向きの内積を足した
+    値の符号（急に曲がる所ではチューブの面が局所的にねじれるので、1 か所だと逆の答えになることがあった）。
+    v0.1.65 で、ポリゴンのチューブに一番近い点を探す（closestPointOnMesh）やり方から変えた（再生が 3.5 倍重くなった）。"""
     cs = curve
     if cmds.nodeType(curve) != "nurbsCurve":
         cs = (cmds.listRelatives(curve, shapes=True, type="nurbsCurve", f=True) or [None])[0]
-    if not cs or not tess:
+    surf = None
+    if tess:
+        surf = (cmds.listConnections(tess + ".inputSurface", s=True, d=False, sh=True) or [None])[0]
+    if not cs or not surf or cmds.nodeType(surf) != "nurbsSurface":
         return None
     base = _base(line)
     made = []
@@ -4764,21 +4769,22 @@ def _build_tube_sign(line, curve, tess):
         return n
     total = mk("plusMinusAverage", "_OG_signSum")       # 足し算（operation 1）
     for k, prm in enumerate(_TUBE_SIGN_AT):
-        pci = mk("pointOnCurveInfo", "_OG_signAt")
-        cmds.connectAttr(cs + ".worldSpace[0]", pci + ".inputCurve", f=True)
-        cmds.setAttr(pci + ".turnOnPercentage", 1)
-        cmds.setAttr(pci + ".parameter", prm)
-        cp = mk("closestPointOnMesh", "_OG_signCP")
-        cmds.connectAttr(tess + ".outputPolygon", cp + ".inMesh", f=True)
-        cmds.connectAttr(pci + ".position", cp + ".inPosition", f=True)
+        ps = mk("pointOnSurfaceInfo", "_OG_signAt")
+        cmds.connectAttr(surf + ".worldSpace[0]", ps + ".inputSurface", f=True)
+        cmds.setAttr(ps + ".turnOnPercentage", 1)
+        cmds.setAttr(ps + ".parameterU", prm)
+        cmds.setAttr(ps + ".parameterV", prm)
+        npc = mk("nearestPointOnCurve", "_OG_signNP")
+        cmds.connectAttr(cs + ".worldSpace[0]", npc + ".inputCurve", f=True)
+        cmds.connectAttr(ps + ".position", npc + ".inPosition", f=True)
         pm = mk("plusMinusAverage", "_OG_signD")
         cmds.setAttr(pm + ".operation", 2)
-        cmds.connectAttr(cp + ".result.position", pm + ".input3D[0]", f=True)
-        cmds.connectAttr(pci + ".position", pm + ".input3D[1]", f=True)
+        cmds.connectAttr(ps + ".position", pm + ".input3D[0]", f=True)
+        cmds.connectAttr(npc + ".result.position", pm + ".input3D[1]", f=True)
         vp = mk("vectorProduct", "_OG_signDot")
         cmds.setAttr(vp + ".operation", 1)
-        cmds.setAttr(vp + ".normalizeOutput", 0)
-        cmds.connectAttr(cp + ".result.normal", vp + ".input1", f=True)
+        cmds.setAttr(vp + ".normalizeOutput", 1)
+        cmds.connectAttr(ps + ".normalizedNormal", vp + ".input1", f=True)
         cmds.connectAttr(pm + ".output3D", vp + ".input2", f=True)
         cmds.connectAttr(vp + ".outputX", total + ".input1D[%d]" % k, f=True)
     cn = mk("condition", "_OG_sign")
@@ -13063,6 +13069,7 @@ def show():
     if _qt_valid(_toon_win) and _toon_win not in wins:
         wins.insert(0, _toon_win)
     _close_and_delete(wins)
+    _guard_edge_curve_eval()
     _toon_win = ToonOutlineUI()
     _toon_win.show()
     _ensure_scene_jobs()   # v0.1.46: シーンを開き直したら隠れ線の紐づけを読み直す
@@ -13080,6 +13087,25 @@ def boot():
         return
     _ensure_scene_jobs()
     _on_scene_changed()
+
+
+def _guard_edge_curve_eval():
+    """v0.1.65: Maya 2023 以前で、スキン等で変形するスムースメッシュプレビュー ON（3 キー）のメッシュに
+    エッジ線・クリース線（polyToCurve＝polyEdgeToCurve、スムースメッシュプレビューに沿う）があると、並列評価で
+    フレームを変えたときに Maya がプロセスごと固まる（Maya の不具合。ツールを使わず polyToCurve → extrude だけ
+    作っても起きる。DG 評価・沿わせない設定・Maya 2024 では起きない）。polyEdgeToCurve を、ほかのノードと
+    同時に計算しない（nodeTypeGloballySerialize）よう評価マネージャーに指定する（このセッションだけの設定。
+    シーンは変えない）。"""
+    try:
+        if int(cmds.about(apiVersion=True)) >= 20240000:
+            return
+        if not (cmds.evaluationManager("polyEdgeToCurve", q=True, nodeTypeGloballySerialize=True) or [False])[0]:
+            cmds.evaluationManager("polyEdgeToCurve", nodeTypeGloballySerialize=True)
+    except Exception:
+        pass
+
+
+_guard_edge_curve_eval()     # 読み込んだとき（Maya 起動時の boot も含む）
 
 
 # v0.1.52: モジュールを読み込み直したとき、古いモジュールが張った曲率ジョブを消して
