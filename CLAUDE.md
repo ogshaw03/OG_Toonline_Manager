@@ -948,6 +948,9 @@ v0.1.64 の検証中に見つけた（前からあった）: スキンで曲が�
   変えて 112〜132ms（v0.1.63 と同じ）。面の法線の向きとポリゴンのチューブの向きは、曲がる箱・回る箱の 40 本 × 10 フレーム
   （スムースメッシュプレビュー ON/OFF）すべてで一致した（`probe_sign.py`）。重さは mayapy で、キャラの一番上のグループに
   移動のキーを打ってフレームを進め、線の形を取る時間で測る（`probe_play_cost.py`。動きが無いシーンでは差が出ない）。
+- **v0.1.67**: v0.1.65 で作った重い測り方（closestPointOnMesh）が入ったシーンは、`fix_tube_profiles` が
+  （測るノードに closestPointOnMesh があれば）消して軽い方で作り直す（利用者のシーンで 150 個 → 0、104ms/フレーム。
+  `probe_migr165.py`: PART=save を v0.1.65 のコピーで → open を現行で）。
 - **v0.1.66: Maya 2023 で固まる件**（下の「検証で踏んだこと」）は Maya の並列評価の不具合だった。ツールを使わず
   polyToCurve → circle → extrude → nurbsToPoly だけ作っても固まり、polyEdgeToCurve の conformToSmoothMeshPreview を
   OFF にする・評価マネージャーを DG（off）にすると固まらない。`_guard_edge_curve_eval` が Maya 2023 以前で

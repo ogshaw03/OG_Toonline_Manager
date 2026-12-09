@@ -365,7 +365,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.66"
+__version__ = "0.1.67"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -4822,8 +4822,9 @@ def fix_tube_profiles(lines):
         try:
             if not _attr_exists(ln, EDGE_TAG) or _is_foreign(ln) or _ukey(ln) in _PROFILE_SKIP:
                 continue
-            if _tube_sign_node(ln):
-                continue        # もう直してある（ツリー更新のたびに重い調べ方をしない）
+            sn = _tube_sign_nodes(ln)
+            if sn and not any(cmds.nodeType(n) == "closestPointOnMesh" for n in sn):
+                continue        # もう直してある（v0.1.65 の重い測り方なら、下で軽い方に入れ替える）
             if _history_lost(ln):
                 continue        # ヒストリーが消えた線（直せなかった物）は触らない
             todo.append((cmds.ls(ln, long=True) or [ln])[0])
@@ -4848,6 +4849,9 @@ def fix_tube_profiles(lines):
                 for pn in [h for h in (cmds.listHistory(lshape, pruneDagObjects=True) or [])
                            if cmds.nodeType(h) == "polyNormal"]:
                     _set_if_diff(pn + ".nodeState", 1)
+                old = _tube_sign_nodes(ln)      # v0.1.65 の測り方（closestPointOnMesh）は重いので作り直す
+                if old:
+                    cmds.delete(old)
                 if _build_tube_sign(ln, crv, tess):
                     _ensure_thickness_chain(ln)
                     n += 1
