@@ -877,6 +877,50 @@ v0.1.54 から目立ったが、仕組み自体はそれ以前からあった。
   落とすとメッシュのグループへ・空白で一番上・左ボタンのドロップではグループは動かない・グループと線を一緒に）。
   ドロップは `QDropEvent` を作って `dropEvent` を呼ぶ（本物のドラッグは背面の Maya では動かせない）。
 
+### ヒストリーを消した線をつなぎ直す（v0.1.64）
+
+利用者の報告: ヒストリーを全部消してしまったのか、線がオブジェクトに追従しなくなった。
+- **何が起きるか**（Maya 2024 で確認）: ライングループ（`toonOutlines_grp`）を選んで「ヒストリーを削除」（`delete -ch`）すると、
+  **中の線全部**のヒストリーが消える（子の分まで）。textureDeformer（とハンドルは残る）・元の outMesh の入力・形どおりの法線・
+  曲率用カラーセットのノード・背面法の太さの計算ノード・エッジ線の polyToCurve〜nurbsToPoly が消え、線はその時の形で固まる。
+  追従の行列ノード（transform の入力）・コントローラー・シェーダ・線の transform の属性（message も）は残るので、移動には
+  付いてくるがスキン等の変形には付いてこない。シーン全体（Delete All by Type > History）だと元のスキンも消える。
+  ※ 「Delete Non-Deformer History」（bakePartialHistory -prePostDeformers）を線に掛けると、Maya は**元のメッシュを消して**
+  そのスキンを線の deformer に直結する（線は動くが元のメッシュが無くなる）。これはツールでは直せない（利用者の操作の取り消しで）。
+- **直し方**: ツリー更新の最初に `repair_lines_with_lost_history`（`ToonOutlineUI._repair_lost_history`）。全部で Undo 1 回。
+  見つけ方は `_history_lost`（textureDeformer が無い／エッジ線の polyEdgeToCurve が無い。リファレンスの線は見ない）。
+  - スクリーン輪郭・フレネル・背面法（`_repair_mesh_line`）: 元は `_kept_source`（① 線の `SRC_LINK`(ogSourceMesh) ② 追従の
+    行列の multMatrix.matrixIn[0] ③ 前の版の parentConstraint のターゲット ④ 名前 `<元>_screen` 等＋頂点数）。生成と同じ並び
+    （textureDeformer → 元の outMesh → 形どおりの法線 → 曲率用カラーセット）で作り直し、太さのつなぎ・重みも戻す。
+    どこにもつながっていない中間シェイプ（消したあとの残り）は消す。
+  - エッジ線・クリース線（`_repair_tube_line`）: 元のエッジから `_tube_pipeline`（生成と同じ）を作り、nurbsTessellate の出口を
+    今のチューブのシェイプにつないで textureDeformer を付け直す（チューブのシェイプ・色・コントローラーはそのまま）。子の中心線・
+    円・面は作り直して前と同じ名前にする。エッジは `SRC_EDGES`（v0.1.64 から生成時に残す）、無ければ `_find_tube_source`:
+    中心線のカーブ（1 次＝CV が元の頂点の位置）とメッシュの頂点を突き合わせる。カーブはヒストリーを消した時の形で固まって
+    いるので、今のフレーム → 前の線で合ったフレーム → 再生範囲の各フレーム の順に見る。別のフレームの形は
+    `MDGContext.makeCurrent()` で outMesh と worldMatrix を評価して取る（現在のフレームを動かさない・Undo に積まない。
+    om2 に MDGContextGuard は無い）。フレームを回すのはグループ名に名前の入った候補だけ・1 回のツリー更新で 20 秒まで。
+  - 直せなかった線は `_REPAIR_SKIP`（このセッションでは調べ直さない・知らせ直さない）。どこにもつながっていない
+    textureDeformerHandle も片付ける。
+- 検証: `gui_hist64_check.py`（OG_PART=main: ライングループのヒストリー削除をフレーム 5 で → フレーム 8 でツールを開く →
+  全部直る・フレーム 1/10 で元どおり・Ctrl+Z 1 回・Redo・太さ・曲率の重み・手がかりを消した線（v0.1.63 までの線）・シーン全体の
+  削除・元を消した線を知らせる・壊れていないシーンで何も変えない・画像。OG_PART=save_old を前の版のコピーで → open_old を現行で）。
+
+### エッジ線・クリース線がフレームの途中で潰れる件（v0.1.64）
+
+v0.1.64 の検証中に見つけた（前からあった）: スキンで曲がる箱のクリース線が、フレーム 1 では太さがあるのに 5〜10 で半径 0 に
+潰れていた。
+- **原因**: 断面の円を `circle(normal=(0,1,0))` の固定の向きで作って `extrude(useProfileNormal=True, reverseSurfaceIfPathReversed=True)`
+  していたため、中心線（polyToCurve）の向きが変わると押し出しの面の裏表が入れ替わる（水平なエッジが少し傾くだけで起きる。
+  箱の 36 本のエッジを各軸 -90〜90° 回すと 28 本が途中で入れ替わった）。法線が内向きになると textureDeformer が内側へ押して、
+  太さ 0.5 では基準半径 0.1 − 0.1 = 0 で潰れる。生成時の `_tube_normals_outward`＋polyNormal は作ったフレームでしか合わない。
+  `reverseSurfaceIfPathReversed` / `useProfileNormal` を変えても直らない。
+- **直し方**: 断面の円（makeNurbCircle）の `normal` を、中心線の始点の接線（`pointOnCurveInfo` の normalizedTangent、
+  turnOnPercentage=1・parameter=0）につなぐ（`_profile_follow_path`。`_tube_pipeline` で生成・つなぎ直しとも）。
+  36 本すべて、どの回転でも外向きのままになった。前の版の線は `fix_tube_profiles`（ツリー更新、全部で Undo 1 回）がつなぎ、
+  生成時に入れた polyNormal は、つないだあとの元の形（nurbsTessellate の出口）が外向きなら止める（nodeState=1）。
+  線を消すと pointOnCurveInfo も一緒に消える（Maya がヒストリーとして片付ける）。
+
 ### 見た目の検証方法
 
 利用者の Maya を commandPort で操作しない（重い操作で落ちたことがある）。専用 MAYA_APP_DIR の GUI Maya 2023 を
