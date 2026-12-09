@@ -236,6 +236,7 @@ FOLLOW_MARK = "ogFollowMatrix"
 # v0.1.64: ヒストリーを消しても残る、線の元の手がかり（線の transform に置く）
 SRC_LINK  = "ogSourceMesh"             # 元メッシュの transform.message → 線（message）
 SRC_EDGES = "ogSourceEdges"            # エッジ線・クリース線の元のエッジ番号（空白区切りの文字列）
+TUBE_SIGN_LINK = "ogTubeSign"          # エッジ線 → チューブの面の向き（外向き +1 / 内向き -1）の condition（message）
 ROOT_HIDDEN_ON = "toonHiddenOn"        # シーン全体で隠れ線を描くか（ROOT の属性、既定 ON）
 HIDDEN_DEPTH_TOL = 0.002               # 隠れ線の前後判定に使う相対深度の許容差
 # v0.1.49: ブラシ（SCRN シェーダの uniform 名と、ラインごと・レイヤーごとの属性名）
@@ -364,7 +365,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.64"
+__version__ = "0.1.65"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -428,7 +429,7 @@ def _ukey(node):
 # _ensure_thickness_chain がラインのコントローラー名の後ろに付けて作るノード（削除時に一緒に消す）
 _CTRL_NODE_SUFFIXES = ("_thkA", "_thkB", "_thkMaskBoost", "_edgeDist", "_thkScale", "_radScale",
                        "_fresScale", "_fresMaxW", "_fresMaxWSens", "_scrnScale", "_scrnDist",
-                       "_visCond")
+                       "_visCond", "_thkSign")
 
 
 def _rename_ctrl_nodes(old_base, new_base):
@@ -4719,61 +4720,107 @@ def _profile_follow_path(circ_mk, curve):
     return pci
 
 
-def _tube_raw_outward(line):
-    """チューブの元の形（nurbsTessellate の出口＝太さの deformer・法線の反転の前）の法線が外向きか。
-    分からなければ None。"""
-    lshape = _mesh_shape_of(line)
-    crv = _axis_curve_shape(line)
-    if not lshape or not crv:
+TUBE_SIGN_MARK = "ogTubeSignNode"      # 面の向きを測るノードに付ける目印（bool）
+_TUBE_SIGN_AT = (0.1, 0.3, 0.5, 0.7, 0.9)   # 中心線のこの割合の所で測って多数決
+
+
+def _tube_sign_nodes(line):
+    """チューブの面の向きを測るノード（condition と、その上流の目印付きのノード）。無ければ []。"""
+    if not _attr_exists(line, TUBE_SIGN_LINK):
+        return []
+    c = cmds.listConnections(line + "." + TUBE_SIGN_LINK, s=True, d=False) or []
+    if not c:
+        return []
+    out = [c[0]]
+    for n in cmds.listHistory(c[0], pruneDagObjects=True) or []:
+        if n not in out and _attr_exists(n, TUBE_SIGN_MARK):
+            out.append(n)
+    return out
+
+
+def _tube_sign_node(line):
+    ns = _tube_sign_nodes(line)
+    return ns[0] if ns else None
+
+
+def _build_tube_sign(line, curve, tess):
+    """v0.1.64: チューブの面が外向きなら +1・内向きなら -1 を毎フレーム出す condition を作り、線につなぐ。
+    押し出しの面の裏表は中心線の向きが変わると途中のフレームで入れ替わる（断面の円を中心線の接線に向けても、
+    スムースメッシュプレビューで曲がった中心線では残った）ので、太さ（textureDeformer.offset）にこの符号を掛けて
+    いつも外へ膨らませる（_ensure_thickness_chain）。測り方: 中心線の 5 か所それぞれで、その点に一番近いチューブ
+    （太さの前の形＝nurbsTessellate の出口）の点の法線と、中心線からその点への向きの内積を足した値の符号
+    （急に曲がる所ではチューブの面が局所的にねじれるので、1 か所だと逆の答えになることがあった）。"""
+    cs = curve
+    if cmds.nodeType(curve) != "nurbsCurve":
+        cs = (cmds.listRelatives(curve, shapes=True, type="nurbsCurve", f=True) or [None])[0]
+    if not cs or not tess:
         return None
-    tess = [n for n in (cmds.listHistory(lshape) or []) if cmds.nodeType(n) == "nurbsTessellate"]
-    if not tess:
+    base = _base(line)
+    made = []
+
+    def mk(typ, suffix):
+        n = cmds.createNode(typ, name=_unique_name(base + suffix))
+        made.append(n)
+        return n
+    total = mk("plusMinusAverage", "_OG_signSum")       # 足し算（operation 1）
+    for k, prm in enumerate(_TUBE_SIGN_AT):
+        pci = mk("pointOnCurveInfo", "_OG_signAt")
+        cmds.connectAttr(cs + ".worldSpace[0]", pci + ".inputCurve", f=True)
+        cmds.setAttr(pci + ".turnOnPercentage", 1)
+        cmds.setAttr(pci + ".parameter", prm)
+        cp = mk("closestPointOnMesh", "_OG_signCP")
+        cmds.connectAttr(tess + ".outputPolygon", cp + ".inMesh", f=True)
+        cmds.connectAttr(pci + ".position", cp + ".inPosition", f=True)
+        pm = mk("plusMinusAverage", "_OG_signD")
+        cmds.setAttr(pm + ".operation", 2)
+        cmds.connectAttr(cp + ".result.position", pm + ".input3D[0]", f=True)
+        cmds.connectAttr(pci + ".position", pm + ".input3D[1]", f=True)
+        vp = mk("vectorProduct", "_OG_signDot")
+        cmds.setAttr(vp + ".operation", 1)
+        cmds.setAttr(vp + ".normalizeOutput", 0)
+        cmds.connectAttr(cp + ".result.normal", vp + ".input1", f=True)
+        cmds.connectAttr(pm + ".output3D", vp + ".input2", f=True)
+        cmds.connectAttr(vp + ".outputX", total + ".input1D[%d]" % k, f=True)
+    cn = mk("condition", "_OG_sign")
+    cmds.setAttr(cn + ".operation", 3)          # >=
+    cmds.setAttr(cn + ".secondTerm", 0.0)
+    cmds.setAttr(cn + ".colorIfTrueR", 1.0)
+    cmds.setAttr(cn + ".colorIfFalseR", -1.0)
+    cmds.connectAttr(total + ".output1D", cn + ".firstTerm", f=True)
+    for n in made:
+        cmds.addAttr(n, ln=TUBE_SIGN_MARK, at="bool", dv=True)
+    if not _attr_exists(line, TUBE_SIGN_LINK):
+        cmds.addAttr(line, ln=TUBE_SIGN_LINK, at="message")
+    cmds.connectAttr(cn + ".message", line + "." + TUBE_SIGN_LINK, f=True)
+    return cn
+
+
+def _tube_tess(line):
+    """チューブの元の形を作る nurbsTessellate（ヒストリーを消していれば None）。"""
+    sh = _mesh_shape_of(line)
+    if not sh:
         return None
-    try:
-        sl = om2.MSelectionList()
-        sl.add(tess[0])
-        sl.add(crv)
-        plug = om2.MFnDependencyNode(sl.getDependNode(0)).findPlug("outputPolygon", False)
-        fm = om2.MFnMesh(plug.asMObject())
-        fc = om2.MFnNurbsCurve(sl.getDagPath(1))
-        pts = fm.getPoints(om2.MSpace.kObject)
-        n = len(pts)
-        if n == 0:
-            return None
-        votes = count = 0
-        for i in range(0, n, max(1, n // 24)):
-            p = pts[i]
-            nrm = fm.getVertexNormal(i, False, om2.MSpace.kObject)
-            cp, _ = fc.closestPoint(p, space=om2.MSpace.kWorld)
-            if (p.x - cp.x) * nrm.x + (p.y - cp.y) * nrm.y + (p.z - cp.z) * nrm.z >= 0.0:
-                votes += 1
-            count += 1
-        return votes * 2 >= count if count else None
-    except Exception:
-        return None
+    t = [n for n in (cmds.listHistory(sh, pruneDagObjects=True) or []) if cmds.nodeType(n) == "nurbsTessellate"]
+    return t[0] if t else None
 
 
 _PROFILE_SKIP = set()
 
 
 def fix_tube_profiles(lines):
-    """v0.1.64: 前の版のエッジ線・クリース線の断面の向きを中心線につなぐ（メッシュが回ると途中のフレームで
-    チューブが潰れて見えなくなっていた）。生成時に入れた法線の反転（polyNormal）は、つないだあとの向きに
-    合わせて止める／使う。直した本数を返す（全部で Undo 1 回。ツリー更新から呼ぶ）。"""
+    """v0.1.64: 前の版のエッジ線・クリース線が、メッシュが回ると途中のフレームで潰れて見えなくなる件を直す
+    （断面の円の向きを中心線につなぎ、面の向きの符号を太さに掛ける。生成時に入れた法線の反転（polyNormal）は
+    止める）。直した本数を返す（全部で Undo 1 回。ツリー更新から呼ぶ）。"""
     todo = []
     for ln in lines:
         try:
             if not _attr_exists(ln, EDGE_TAG) or _is_foreign(ln) or _ukey(ln) in _PROFILE_SKIP:
                 continue
-            crv = _axis_curve_shape(ln)
-            if not crv or cmds.listConnections(crv + ".worldSpace", s=False, d=True, type="pointOnCurveInfo"):
-                continue        # もうつないである（ツリー更新のたびに重い調べ方をしない）
-            circ = _line_circle_node(ln)
-            if not circ or cmds.listConnections(circ + ".normal", s=True, d=False):
-                continue
+            if _tube_sign_node(ln):
+                continue        # もう直してある（ツリー更新のたびに重い調べ方をしない）
             if _history_lost(ln):
-                continue        # ヒストリーが消えた線（直せなかった物）はつながない
-            todo.append(((cmds.ls(ln, long=True) or [ln])[0], circ))
+                continue        # ヒストリーが消えた線（直せなかった物）は触らない
+            todo.append((cmds.ls(ln, long=True) or [ln])[0])
         except Exception:
             pass
     if not todo:
@@ -4781,18 +4828,23 @@ def fix_tube_profiles(lines):
     n = 0
     cmds.undoInfo(openChunk=True)
     try:
-        for ln, circ in todo:
+        for ln in todo:
             try:
                 crv = _axis_curve_shape(ln)
-                if not crv or not _profile_follow_path(circ, crv):
+                tess = _tube_tess(ln)
+                circ = _line_circle_node(ln)
+                if not crv or not tess:
                     _PROFILE_SKIP.add(_ukey(ln))
                     continue
-                out = _tube_raw_outward(ln)
+                if circ and not cmds.listConnections(circ + ".normal", s=True, d=False):
+                    _profile_follow_path(circ, crv)
                 lshape = _mesh_shape_of(ln)
-                if out is not None:
-                    for pn in [h for h in (cmds.listHistory(lshape) or []) if cmds.nodeType(h) == "polyNormal"]:
-                        _set_if_diff(pn + ".nodeState", 0 if out is False else 1)
-                n += 1
+                for pn in [h for h in (cmds.listHistory(lshape, pruneDagObjects=True) or [])
+                           if cmds.nodeType(h) == "polyNormal"]:
+                    _set_if_diff(pn + ".nodeState", 1)
+                if _build_tube_sign(ln, crv, tess):
+                    _ensure_thickness_chain(ln)
+                    n += 1
             except Exception:
                 _PROFILE_SKIP.add(_ukey(ln))
     finally:
@@ -4844,11 +4896,6 @@ def _repair_tube_line(line, src_tr, edges):
     _drop_unused_intermediates(line_l)
     cmds.connectAttr(up, lshape + ".inMesh", f=True)
     cmds.delete(tube)
-    if not _tube_normals_outward(lshape, curve):
-        try:
-            cmds.polyNormal(lshape, normalMode=0, ch=True)
-        except Exception:
-            pass
     defm = cmds.textureDeformer(lshape, strength=0, offset=DEFAULT_EDGE_THICK * EDGE_THICK_SCALE,
                                 direction="Normal")[0]
     _hide_handle(defm)
@@ -4868,6 +4915,10 @@ def _repair_tube_line(line, src_tr, edges):
         except Exception:
             pass
     _link_source(line_l, src_tr, edges)
+    try:
+        _build_tube_sign(line_l, _axis_curve_shape(line_l), up.split(".")[0])
+    except Exception:
+        pass
     _forget_line_caches(line_l)
     _ensure_thickness_chain(line_l)
     try:
@@ -4944,18 +4995,39 @@ def _nearest_vertex(fn, wm, inv, p):
     return best, bd
 
 
-def _edges_from_points(shape, fn, wm, pts, closed, tol):
-    """点の並びをメッシュの頂点の並びにし、隣どうしをつなぐエッジの番号を返す（合わなければ None）。"""
-    inv = wm.inverse()
-    v0, d0 = _nearest_vertex(fn, wm, inv, pts[0])
-    if v0 is None or d0 > tol:
-        return None
-    vids = [v0]
-    for p in pts[1:]:
-        v, d = _nearest_vertex(fn, wm, inv, p)
-        if v is None or d > tol:
-            return None
-        vids.append(v)
+def _edge_between(itv, ite, a, b):
+    itv.setIndex(a)
+    for e in itv.getConnectedEdges():
+        ite.setIndex(e)
+        if b in (ite.vertexId(0), ite.vertexId(1)):
+            return e
+    return None
+
+
+def _vertex_path(itv, a, b, depth):
+    """a から b への頂点の道（a・b を含む。depth 本以内のエッジ）。無ければ None。"""
+    prev = {a: None}
+    front = [a]
+    for _ in range(depth):
+        nxt = []
+        for v in front:
+            itv.setIndex(v)
+            for w in itv.getConnectedVertices():
+                if w in prev:
+                    continue
+                prev[w] = v
+                if w == b:
+                    path = [b]
+                    while prev[path[-1]] is not None:
+                        path.append(prev[path[-1]])
+                    return path[::-1]
+                nxt.append(w)
+        front = nxt
+    return None
+
+
+def _edges_of_chain(shape, vids, closed, fill=0):
+    """頂点の並び → 隣どうしをつなぐエッジの番号。fill > 0 なら、つながっていない所を fill 本までの道で埋める。"""
     sl = om2.MSelectionList()
     sl.add(shape)
     dag = sl.getDagPath(0)
@@ -4966,17 +5038,204 @@ def _edges_from_points(shape, fn, wm, pts, closed, tol):
         pairs.append((vids[-1], vids[0]))
     edges = []
     for a, b in pairs:
-        itv.setIndex(a)
-        hit = None
-        for e in itv.getConnectedEdges():
-            ite.setIndex(e)
-            if b in (ite.vertexId(0), ite.vertexId(1)):
-                hit = e
-                break
-        if hit is None:
+        e = _edge_between(itv, ite, a, b)
+        if e is not None:
+            edges.append(e)
+            continue
+        path = _vertex_path(itv, a, b, fill) if fill else None
+        if not path:
             return None
-        edges.append(hit)
+        for x, y in zip(path[:-1], path[1:]):
+            e = _edge_between(itv, ite, x, y)
+            if e is None:
+                return None
+            edges.append(e)
     return edges
+
+
+def _edges_from_points(shape, fn, wm, pts, closed, tol):
+    """点の並びをメッシュの頂点の並びにし、隣どうしをつなぐエッジの番号を返す（合わなければ None）。
+    スムースメッシュプレビューが OFF のメッシュで作った線（中心線の点＝元の頂点の位置）用。"""
+    inv = wm.inverse()
+    vids = []
+    for p in pts:
+        v, d = _nearest_vertex(fn, wm, inv, p)
+        if v is None or d > tol:
+            return None
+        vids.append(v)
+    return _edges_of_chain(shape, vids, closed)
+
+
+def _curve_points_of(curve_shape, t=None):
+    """カーブ（shape）の CV（ワールド）。t を渡すとそのフレームの形（現在のフレームは動かさない）。"""
+    sl = om2.MSelectionList()
+    sl.add(curve_shape)
+    if t is None:
+        cvs = om2.MFnNurbsCurve(sl.getDagPath(0)).cvPositions(om2.MSpace.kWorld)
+    else:
+        plug = om2.MFnDependencyNode(sl.getDependNode(0)).findPlug("worldSpace", False).elementByLogicalIndex(0)
+        ctx = om2.MDGContext(om2.MTime(t, om2.MTime.uiUnit()))
+        prev = ctx.makeCurrent()
+        try:
+            data = plug.asMObject()
+        finally:
+            prev.makeCurrent()
+        cvs = om2.MFnNurbsCurve(data).cvPositions(om2.MSpace.kObject)
+    pts = []
+    for p in cvs:
+        p = om2.MPoint(p)
+        if pts and pts[-1].distanceTo(p) < 1e-9:
+            continue
+        pts.append(p)
+    if len(pts) > 2 and pts[0].distanceTo(pts[-1]) < 1e-6:
+        pts = pts[:-1]
+    return pts
+
+
+def _points_alike(a, b, tol):
+    """同じ数の点で、同じ並び（逆向き・閉じたカーブの始まりのずれは問わない）に tol 以内で重なるか。"""
+    n = len(a)
+    if n != len(b) or n == 0:
+        return False
+    j = min(range(n), key=lambda k: a[0].distanceTo(b[k]))
+    for step in (1, -1):
+        if all(a[i].distanceTo(b[(j + step * i) % n]) <= tol for i in range(n)):
+            return True
+    return False
+
+
+def _smooth_chains(shape, fn, wm, pts, closed):
+    """スムースメッシュプレビュー ON のメッシュで作った線の中心線は、元の 1 辺が 2^L 個に分かれて、
+    なめらかにした形に沿っている。2^L 個おきの点（元の頂点をなめらかにした位置）のそれぞれの近くの頂点から、
+    隣どうしがエッジでつながり、点からの距離の合計がいちばん小さい並びを選んで、エッジの並びの候補を返す
+    （合っているかは作り直したカーブと比べて確かめる）。いちばん近い 1 つを選ぶと、なめらかにして頂点が大きく
+    動く所や、同じ位置に重なった（つながっていない）頂点がある所で外れた。"""
+    n_seg = len(pts) if closed else len(pts) - 1
+    levels = []
+    try:
+        if cmds.getAttr(shape + ".displaySmoothMesh"):
+            levels.append(int(cmds.getAttr(shape + ".smoothLevel")))
+    except Exception:
+        pass
+    for L in (1, 2, 3, 4):
+        if L not in levels:
+            levels.append(L)
+    sl = om2.MSelectionList()
+    sl.add(shape)
+    itv = om2.MItMeshVertex(sl.getDagPath(0))
+    world = [p * wm for p in fn.getPoints(om2.MSpace.kObject)]
+    nbr = {}
+
+    def neighbors(v):
+        r = nbr.get(v)
+        if r is None:
+            itv.setIndex(v)
+            r = nbr[v] = set(itv.getConnectedVertices())
+        return r
+
+    grids = {}
+
+    def near(p, radius):
+        g = grids.get(radius)
+        if g is None:
+            g = {}
+            for i, q in enumerate(world):
+                g.setdefault((int(math.floor(q.x / radius)), int(math.floor(q.y / radius)),
+                              int(math.floor(q.z / radius))), []).append(i)
+            grids[radius] = g
+        cx, cy, cz = int(math.floor(p.x / radius)), int(math.floor(p.y / radius)), int(math.floor(p.z / radius))
+        out = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for i in g.get((cx + dx, cy + dy, cz + dz), ()):
+                        d = world[i].distanceTo(p)
+                        if d <= radius:
+                            out.append((d, i))
+        out.sort()
+        return out[:16]
+
+    out = []
+    for L in levels:
+        k = 2 ** L
+        if k < 2 or n_seg % k or n_seg // k < 1:
+            continue
+        for off in (range(k) if closed else (0,)):
+            idx = list(range(off, n_seg + (0 if closed else 1), k))
+            sp = [pts[i % len(pts)] for i in idx]
+            if closed and len(sp) < 3:
+                continue
+            gaps = [sp[i].distanceTo(sp[i + 1]) for i in range(len(sp) - 1)]
+            radius = max(1e-6, max(gaps) if gaps else 1.0)
+            cand = [near(q, radius) for q in sp]
+            if not all(cand):
+                continue
+            # 隣どうしがつながる並びのうち、距離の合計がいちばん小さいもの（閉じていれば最初と最後もつながる）
+            starts = [c[1] for c in cand[0]] if closed else [None]
+            best = None
+            for st in starts:
+                cost = {}
+                back = []
+                for d, v in cand[0]:
+                    if st is None or v == st:
+                        cost[v] = d
+                for i in range(1, len(cand)):
+                    nc, bk = {}, {}
+                    for d, v in cand[i]:
+                        nb = neighbors(v)
+                        bestp = None
+                        for u, c in cost.items():
+                            if u in nb and (bestp is None or c < bestp[0]):
+                                bestp = (c, u)
+                        if bestp:
+                            nc[v] = bestp[0] + d
+                            bk[v] = bestp[1]
+                    back.append(bk)
+                    cost = nc
+                    if not cost:
+                        break
+                if not cost:
+                    continue
+                ends = [(c, v) for v, c in cost.items() if not closed or st in neighbors(v)]
+                if not ends:
+                    continue
+                c, v = min(ends)
+                if best is None or c < best[0]:
+                    chain = [v]
+                    for bk in reversed(back):
+                        chain.append(bk[chain[-1]])
+                    best = (c, chain[::-1])
+            if not best or len(set(best[1])) != len(best[1]):
+                continue
+            edges = _edges_of_chain(shape, best[1], closed)
+            if edges:
+                out.append(edges)
+    return out
+
+
+def _tube_edges_at(src_tr, s, t, pts, closed, tol, temp):
+    """フレーム t（None＝今）で、中心線の点 pts に合う元のエッジを探す（合わなければ None）。
+    temp: {エッジの並び: 作り直したカーブの shape}（確かめる用の一時カーブ。呼び出し側で消す）。"""
+    fn, wm = _mesh_at(s, t)
+    edges = _edges_from_points(s, fn, wm, pts, closed, tol)
+    if edges:
+        return edges
+    seg = min(pts[i].distanceTo(pts[(i + 1) % len(pts)]) for i in range(len(pts) - (0 if closed else 1)))
+    vtol = max(1e-4, seg * 0.2)
+    for edges in _smooth_chains(s, fn, wm, pts, closed):
+        key = (s, tuple(sorted(set(edges))))
+        cs = temp.get(key)
+        if cs is None:
+            try:
+                cmds.select(["{}.e[{}]".format(src_tr, i) for i in edges], r=True)
+                crv = cmds.polyToCurve(form=2, degree=1, ch=True)[0]
+                cs = (cmds.listRelatives(crv, shapes=True, f=True) or [None])[0]
+            except Exception:
+                cs = ""
+            temp[key] = cs
+        if cs and _points_alike(pts, _curve_points_of(cs, t), vtol):
+            return edges
+    return None
 
 
 def _tube_source_candidates(line):
@@ -5047,45 +5306,48 @@ def _find_tube_source(line, memo):
     seg = min(pts[i].distanceTo(pts[i + 1]) for i in range(len(pts) - 1))
     tol = max(1e-6, seg * 0.05)
     cands = _tube_source_candidates(line)
-    # 今のフレーム（バウンディングボックスで先にふるう）
-    for tr, s, _named in cands:
-        if not _near_bbox(s, pts[0], tol):
-            continue
-        try:
-            fn, wm = _mesh_at(s)
-            edges = _edges_from_points(s, fn, wm, pts, closed, tol)
-        except Exception:
-            edges = None
-        if edges:
-            return tr, edges
-    # 前の線で合ったフレーム（名前の手がかりのある候補）→ 再生範囲の各フレーム
-    # （1 点目が合うフレームだけ続きを調べる。全部見ても合わなかったメッシュは、この回はもう見ない。
-    #   時間がかかりすぎないよう、1 回のツリー更新で 20 秒まで）
-    if "deadline" not in memo:
-        memo["deadline"] = _time.time() + 20.0
-    dead = memo.setdefault("dead", set())
-    for tr, s, named in cands:
-        if not named or s in dead:
-            continue
-        frames = _frames_to_try()
-        if memo.get("frame") is not None:
-            frames = [memo["frame"]] + [f for f in frames if f != memo["frame"]]
-        for t in frames:
-            if _time.time() > memo["deadline"]:
-                return None
+    temp = {}
+    try:
+        # 今のフレーム（バウンディングボックスで先にふるう）
+        for tr, s, named in cands:
+            if not named and not _near_bbox(s, pts[0], tol):
+                continue
             try:
-                fn, wm = _mesh_at(s, t)
-                v, d = _nearest_vertex(fn, wm, wm.inverse(), pts[0])
-                if v is None or d > tol:
-                    continue
-                edges = _edges_from_points(s, fn, wm, pts, closed, tol)
+                edges = _tube_edges_at(tr, s, None, pts, closed, tol, temp)
             except Exception:
                 edges = None
             if edges:
-                memo["frame"] = t
                 return tr, edges
-        dead.add(s)
-    return None
+        # 前の線で合ったフレーム → 再生範囲の各フレーム（名前の手がかりのある候補だけ。全部見ても合わなかった
+        # メッシュは、この回はもう見ない。時間がかかりすぎないよう、1 回のツリー更新で 20 秒まで）
+        if "deadline" not in memo:
+            memo["deadline"] = _time.time() + 20.0
+        dead = memo.setdefault("dead", set())
+        for tr, s, named in cands:
+            if not named or s in dead:
+                continue
+            frames = _frames_to_try()
+            if memo.get("frame") is not None:
+                frames = [memo["frame"]] + [f for f in frames if f != memo["frame"]]
+            for t in frames:
+                if _time.time() > memo["deadline"]:
+                    return None
+                try:
+                    edges = _tube_edges_at(tr, s, t, pts, closed, tol, temp)
+                except Exception:
+                    edges = None
+                if edges:
+                    memo["frame"] = t
+                    return tr, edges
+            dead.add(s)
+        return None
+    finally:
+        for cs in temp.values():
+            if cs and cmds.objExists(cs):
+                try:
+                    cmds.delete(cmds.listRelatives(cs, parent=True, f=True) or cs)
+                except Exception:
+                    pass
 
 
 _REPAIR_SKIP = set()    # 直せなかった線（_ukey）。ツリー更新のたびに調べ直さない
@@ -5106,6 +5368,10 @@ def repair_lines_with_lost_history(lines):
     fixed, failed = [], []
     sel = cmds.ls(sl=True, long=True) or []
     memo = {}
+    try:
+        cmds.waitCursor(state=True)     # 線が多いと十数秒かかる（170 本で 18 秒）
+    except Exception:
+        pass
     cmds.undoInfo(openChunk=True)
     try:
         for ln in todo:
@@ -5152,6 +5418,10 @@ def repair_lines_with_lost_history(lines):
             pass
     finally:
         cmds.undoInfo(closeChunk=True)
+        try:
+            cmds.waitCursor(state=False)
+        except Exception:
+            pass
     return fixed, failed
 
 
@@ -5264,7 +5534,17 @@ def _ensure_thickness_chain(line):
             mS = cmds.createNode("multDoubleLinear", name=mS)
         _connect(mTD + ".output", mS + ".input1")   # v0.1.33: mB→mTD→mS
         _set_if_diff(mS + ".input2", EDGE_THICK_SCALE)
-        _connect(mS + ".output", target)
+        # v0.1.64: チューブの面が内向きのフレームでは符号を反転して、いつも外へ膨らませる
+        sign = _tube_sign_node(line)
+        out = mS + ".output"
+        if sign:
+            mG = base + "_thkSign"
+            if not cmds.objExists(mG):
+                mG = cmds.createNode("multDoubleLinear", name=mG)
+            _connect(mS + ".output", mG + ".input1")
+            _connect(sign + ".outColorR", mG + ".input2")
+            out = mG + ".output"
+        _connect(out, target)
         # 円プロファイルの基準半径も太さに比例させ、細くするとチューブ全体が細る
         circ = _line_circle_node(line)
         if circ:
@@ -9872,14 +10152,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
         line = cmds.rename(line, _unique_name("edgeLine1"))
         lshape = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True)[0]
 
-        # チューブの法線が内向きだと textureDeformer が内側へ押し込み、offset が基準半径を
-        # 超えるとチューブが反転する。生成直後に外向きか調べ、内向きなら法線反転を履歴に積む
-        # （textureDeformer の前に積むことで、deformer が外向き法線を読んで必ず膨らむ）。
-        if not _tube_normals_outward(lshape, curve):
-            try:
-                cmds.polyNormal(lshape, normalMode=0, ch=True)
-            except Exception:
-                pass
+        # チューブの法線が内向きだと textureDeformer が内側へ押し込み、チューブが潰れる。前は生成したフレームで
+        # 調べて法線反転（polyNormal）を積んでいたが、面の裏表はメッシュが回ると途中のフレームで入れ替わるので、
+        # v0.1.64 から面の向きの符号を毎フレーム測って太さに掛ける（下の _build_tube_sign）。
+        tess = (cmds.listConnections(lshape + ".inMesh", s=True, d=False) or [None])[0]
 
         # hull ラインと同じく textureDeformer で太さ(offset)＋曲率起伏(weightList)を出す
         td = cmds.textureDeformer(lshape, strength=0, offset=thick, direction="Normal")
@@ -9901,6 +10177,8 @@ class ToonOutlineUI(QtWidgets.QDialog):
         src_obj = (cmds.ls(obj, long=True) or [None])[0] if obj else None
         if src_obj:
             _link_source(line, src_obj, _edge_indices_of(comps))
+        if tess and cmds.nodeType(tess) == "nurbsTessellate":
+            _build_tube_sign(line, curve, tess)
         # 中間ノード（カーブ/円/NURBS面）はラインの子に隠して格納（履歴は保持）
         for n in (curve, circ_x, surf):
             if n and cmds.objExists(n):
@@ -10389,6 +10667,8 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 victims.add(gn)
             for fn_ in _follow_nodes(line):     # v0.1.62: 元に重ねる行列のノード
                 victims.add(fn_)
+            for sn_ in _tube_sign_nodes(line):  # v0.1.64: チューブの面の向きを測るノード
+                victims.add(sn_)
             # 重なりマスク本体（別ホルダー）と膨らみ乗算ノードもラインと一緒に削除する
             m = _mask_of(line)
             if m:

@@ -900,6 +900,14 @@ v0.1.54 から目立ったが、仕組み自体はそれ以前からあった。
     いるので、今のフレーム → 前の線で合ったフレーム → 再生範囲の各フレーム の順に見る。別のフレームの形は
     `MDGContext.makeCurrent()` で outMesh と worldMatrix を評価して取る（現在のフレームを動かさない・Undo に積まない。
     om2 に MDGContextGuard は無い）。フレームを回すのはグループ名に名前の入った候補だけ・1 回のツリー更新で 20 秒まで。
+  - **v0.1.65: スムースメッシュプレビュー ON（3 キー）のメッシュで作ったエッジ線**は、polyToCurve の
+    conformToSmoothMeshPreview（既定 ON）で中心線がなめらかにした形に沿い、元の 1 辺が 2^smoothLevel 個に分かれる
+    （利用者のシーンの 30 本中 24 本がこれで、v0.1.64 では直らなかった）。`_smooth_chains`: 2^L 個おきの点（元の頂点を
+    なめらかにした位置）ごとに近くの頂点（格子で探す・16 個まで）を候補にし、隣どうしがエッジでつながり距離の合計が
+    いちばん小さい並びを選ぶ（閉じた線は始まりのずれも試す）。いちばん近い 1 つを選ぶ方法は、なめらかにして頂点が大きく
+    動く所・同じ位置に重なった（つながっていない継ぎ目の）頂点で外れた。選んだエッジで polyToCurve を作り、元の中心線と
+    点が同じか（`_points_alike`）を確かめてから使う（`_tube_edges_at`。一時カーブは最後に消す）。
+    利用者のシーンで 172 本（エッジ線 30 本）すべて直り、エッジは元と同じ・スクリーン輪郭等の元も同じ（mayapy、18 秒）。
   - 直せなかった線は `_REPAIR_SKIP`（このセッションでは調べ直さない・知らせ直さない）。どこにもつながっていない
     textureDeformerHandle も片付ける。
 - 検証: `gui_hist64_check.py`（OG_PART=main: ライングループのヒストリー削除をフレーム 5 で → フレーム 8 でツールを開く →
@@ -915,11 +923,31 @@ v0.1.64 の検証中に見つけた（前からあった）: スキンで曲が�
   箱の 36 本のエッジを各軸 -90〜90° 回すと 28 本が途中で入れ替わった）。法線が内向きになると textureDeformer が内側へ押して、
   太さ 0.5 では基準半径 0.1 − 0.1 = 0 で潰れる。生成時の `_tube_normals_outward`＋polyNormal は作ったフレームでしか合わない。
   `reverseSurfaceIfPathReversed` / `useProfileNormal` を変えても直らない。
-- **直し方**: 断面の円（makeNurbCircle）の `normal` を、中心線の始点の接線（`pointOnCurveInfo` の normalizedTangent、
-  turnOnPercentage=1・parameter=0）につなぐ（`_profile_follow_path`。`_tube_pipeline` で生成・つなぎ直しとも）。
-  36 本すべて、どの回転でも外向きのままになった。前の版の線は `fix_tube_profiles`（ツリー更新、全部で Undo 1 回）がつなぎ、
-  生成時に入れた polyNormal は、つないだあとの元の形（nurbsTessellate の出口）が外向きなら止める（nodeState=1）。
-  線を消すと pointOnCurveInfo も一緒に消える（Maya がヒストリーとして片付ける）。
+- **直し方**（2 つ）:
+  1. 断面の円（makeNurbCircle）の `normal` を、中心線の始点の接線（`pointOnCurveInfo` の normalizedTangent、
+     turnOnPercentage=1・parameter=0）につなぐ（`_profile_follow_path`。`_tube_pipeline` で生成・つなぎ直しとも）。
+     スムースメッシュプレビュー OFF の箱の 36 本は、どの回転でも外向きのままになった。面の向きの入れ替わりは
+     頂点の並びも変える（太さプロファイルなど頂点ごとの重みが端と端で入れ替わる）ので、これで減らしておく。
+     ※ 円の中心も始点につなぐ案は、fixedPath の押し出しで位置が二重にずれる（半径 6〜10）ので不可。
+     `useComponentPivot` / `reverseSurfaceIfPathReversed` / `useProfileNormal` の組み合わせを総当たりしても、
+     スムースメッシュプレビュー ON の曲がった中心線では 12 本中 2 本が入れ替わった。
+  2. **面の向きの符号を毎フレーム測って太さに掛ける**（`_build_tube_sign`）。中心線の 5 か所（0.1〜0.9）で、
+     pointOnCurveInfo の点 → closestPointOnMesh（太さの前の形＝nurbsTessellate の出口）→ 法線と（点 − 中心線の点）の
+     内積（vectorProduct）を plusMinusAverage で足し、condition で ±1。`_ensure_thickness_chain` のエッジ線の分岐で
+     `<ctrl>_thkSign`（multDoubleLinear）を `_thkScale` と offset の間に入れる。線 → condition は `TUBE_SIGN_LINK`、
+     測るノードには目印 `TUBE_SIGN_MARK`（削除時に `_gather` が `_tube_sign_nodes` で巻き込む）。
+     1 か所だけで測ると、急に曲がる所でチューブの面が局所的にねじれている線（利用者のシーンの edgeLine5）で逆の答えに
+     なった。生成時の polyNormal（法線の反転）は使わない（符号と二重になる）。
+  前の版の線は `fix_tube_profiles`（ツリー更新、全部で Undo 1 回）が 1・2 を入れ、生成時に入れた polyNormal を止める
+  （nodeState=1）。利用者のシーンで、急に曲がる所が 3 割ほど細くなる線が 1〜2 本残る（押し出しの面そのものが
+  折れている所。保存されていた状態でも別の線に同じ種類の細りがあった）。
+- **検証で踏んだこと**: 背面の GUI Maya 2023 を OpenGL（MAYA_VP2_DEVICE_OVERRIDE なし）で起動し、スムースメッシュ
+  プレビュー ON の箱にエッジ線を作ると、Maya がプロセスごと固まって外から終了もできなくなった（3 回、各 1.7GB 残る）。
+  利用者のシーンは DirectX 11（dx11Shader だけ）なので、2023 の確認は **必ず VirtualDeviceDx11 で**起動する。
+  ただし DirectX 11 でも、v0.1.63（今回の変更の前）でも同じ所（線を作ったあとフレームを変える所）で固まった＝前からの
+  現象で、今回の変更が原因ではない（Maya 2024 では起きない・mayapy 2023 では起きない）。背面の Maya 2023 では
+  「スキン＋スムースメッシュプレビュー ON のメッシュにエッジ線」の場面を GUI で流さない（mayapy で確かめる）。
+  固まった Maya は taskkill でも消えず、各 1.7GB 残った（6 個）。
 
 ### 見た目の検証方法
 
