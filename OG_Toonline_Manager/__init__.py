@@ -365,7 +365,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.67"
+__version__ = "0.1.68"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -1840,6 +1840,66 @@ def _upgrade_scrn_shader(line):
     return True
 
 
+_TRIM_DONE = set()      # v0.1.68: このセッションで素通しの要不要を決めた線（_ukey）。シーンを開く・再取得で消す
+
+
+def _source_normal_needs(src_shape):
+    """(ロック解除が要るか, 全辺なめらかが要るか): 元メッシュにロックした（編集した）法線があるか・
+    ハードエッジがあるか。分からなければ両方要る。"""
+    need_unlock = need_soft = True
+    try:
+        locks = cmds.polyNormalPerVertex(src_shape + ".vtx[*]", q=True, freezeNormal=True) or []
+        need_unlock = any(locks)
+    except Exception:
+        pass
+    try:
+        sl = om2.MSelectionList()
+        sl.add(src_shape)
+        it = om2.MItMeshEdge(sl.getDagPath(0))
+        need_soft = False
+        while not it.isDone():
+            if not it.isSmooth:
+                need_soft = True
+                break
+            it.next()
+    except Exception:
+        need_soft = True
+    return need_unlock, need_soft
+
+
+def _trim_line_nodes(line, needs=None):
+    """v0.1.68: 毎フレームの計算を減らす（元のメッシュが変形するたびに、線のノードは形を計算し直す）。
+    - スクリーン輪郭の太さの変形（textureDeformer、押し出し量は 0 で固定）は形を変えないので素通し（nodeState=1）。
+    - 形どおりの法線（v0.1.57）のロック解除（polyNormalPerVertex）は元にロックした法線があるときだけ、
+      全辺なめらか（polySoftEdge）は元にハードエッジがあるときだけ動かし、ほかは素通し。
+    利用者のシーン（スクリーン輪郭 142 本・元のロックした法線は 2 個）で 1 フレーム 100ms → 約 45ms（並列なしで測った値）。
+    元の法線を後から編集したら、ツールを開き直すか「再取得」で決め直す。needs: {元の shape: (要, 要)} の使い回し。"""
+    _TRIM_DONE.add(_ukey(line))
+    if _is_foreign(line):
+        return
+    is_scrn = _attr_exists(line, SCRN_TAG)
+    if not (is_scrn or _attr_exists(line, FRES_TAG)):
+        return
+    defm = _line_deformer(line)
+    if is_scrn and defm:
+        _set_if_diff(defm + ".nodeState", 1)
+    nodes = _geo_nrm_nodes(line)
+    if not nodes:
+        return
+    src = _line_src_shape(line) if defm else None
+    if not src or cmds.nodeType(src) != "mesh" or _mesh_shape_of(line) == src:
+        return
+    if needs is None:
+        needs = {}
+    if src not in needs:
+        needs[src] = _source_normal_needs(src)
+    need_unlock, need_soft = needs[src]
+    for n in nodes:
+        t = cmds.nodeType(n)
+        want = 0 if ((t == "polyNormalPerVertex" and need_unlock) or (t == "polySoftEdge" and need_soft)) else 1
+        _set_if_diff(n + ".nodeState", want)
+
+
 def _prepare_scrn_lines():
     """既存 SCRN ラインを現行シェーダ＋見え方属性へ揃える（冪等・ツール起動時に呼ぶ）。"""
     for ln in _all_screen_lines():
@@ -1865,6 +1925,19 @@ def _prepare_scrn_lines():
             _ensure_geo_normals(ln)
         except Exception:
             pass
+    # v0.1.68: 毎フレームの計算のうち、この線では要らない物を素通しにする（全部で Undo 1 回）
+    todo = [ln for ln in _all_screen_lines() + _all_fresnel_lines() if _ukey(ln) not in _TRIM_DONE]
+    if todo:
+        cmds.undoInfo(openChunk=True)
+        try:
+            needs = {}
+            for ln in todo:
+                try:
+                    _trim_line_nodes(ln, needs)
+                except Exception:
+                    pass
+        finally:
+            cmds.undoInfo(closeChunk=True)
     # エッジ/クリース線は、詳細設定を使ったもの（見え方属性がある）だけ接続を直す。
     # 使っていない線を勝手に専用シェーダへ切り替えない（共通カラーに付いたままにする）。
     for ln in _all_detail_lines():
@@ -3394,12 +3467,22 @@ def _insert_geo_normals(line, defm):
         return False
     cmds.undoInfo(openChunk=True)     # ツールを開いたときの切り替えも Undo 1 回にまとめる
     try:
-        # polyNormalPerVertex / polySoftEdge はメッシュの部品に対するコマンドなので、deformer の出口を受ける
-        # 一時的な中間シェイプに掛けて作り、できたノードを線のシェイプ側へつなぎ替えてから一時シェイプを消す
+        # polyNormalPerVertex / polySoftEdge はメッシュの部品に対するコマンドなので、一時的なメッシュに掛けて
+        # ノードを作り、線の流れ（deformer の出口 → 線のシェイプ）へつなぎ替えてから一時メッシュを消す。
+        # v0.1.68: 一時メッシュは deformer の出口に直接つながず、その時の形を写した「切り離したメッシュ」の先に置く。
+        # 前は deformer の出口につないだ一時メッシュに掛けていたので、Maya が変形の前（＝元のメッシュ側）に
+        # 入れようとして、元の法線の編集がヒストリー（polyNormalPerVertex）にあると、その元のノードを書き換えて
+        # **元のメッシュの法線のロックを解除していた**（ノードは作られず、線の法線もそのまま）。
+        # ロック解除のノードは頂点ごとに「解除」の印を持つので、一時メッシュは線と同じ頂点数にする。
         tr = cmds.createNode("transform", name=_base(line) + "_OG_geoTmp")
+        snap = cmds.createNode("mesh", name=_base(line) + "_OG_geoSnapShape", parent=tr)
+        cmds.setAttr(snap + ".intermediateObject", 1)
+        cmds.connectAttr(out_plug, snap + ".inMesh", f=True)
+        cmds.polyEvaluate(snap, vertex=True)    # 今の形を計算させて取り込ませる（getAttr では空のまま切り離された）
+        cmds.disconnectAttr(out_plug, snap + ".inMesh")
         tmp = cmds.createNode("mesh", name=_base(line) + "_OG_geoTmpShape", parent=tr)
         cmds.setAttr(tmp + ".intermediateObject", 1)
-        cmds.connectAttr(out_plug, tmp + ".inMesh", f=True)
+        cmds.connectAttr(snap + ".outMesh", tmp + ".inMesh", f=True)
         cmds.polyNormalPerVertex(tmp + ".vtx[*]", unFreezeNormal=True)
         cmds.polySoftEdge(tmp + ".e[*]", angle=180)
         up = (cmds.listConnections(tmp + ".inMesh", s=True, d=False, p=True) or [None])[0]
@@ -3414,6 +3497,7 @@ def _insert_geo_normals(line, defm):
         soft, unlock = nodes
         for nd in nodes:
             cmds.addAttr(nd, ln=GEO_NRM_MARK, at="bool", dv=True)
+        cmds.connectAttr(out_plug, unlock + ".inputPolymesh", f=True)
         cmds.connectAttr(soft + ".output", dst, f=True)
         cmds.disconnectAttr(soft + ".output", tmp + ".inMesh")
         cmds.delete(tr)
@@ -4668,6 +4752,9 @@ def _repair_mesh_line(line, src_tr):
             _insert_geo_normals(line, defm)
         except Exception:
             pass
+    if is_scrn or is_fres:
+        _TRIM_DONE.discard(_ukey(line))
+        _trim_line_nodes(line)          # v0.1.68: 要らない毎フレームの計算を素通しに
     if is_scrn:
         _init_scrn_color_set(lshape)
         shd = _fresnel_shader(line)
@@ -7296,7 +7383,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
         crow2.addWidget(b_grp)
         b_ref = QtWidgets.QPushButton("一覧更新")
         b_ref.setToolTip("ツリーの内容をシーンから再読み込みする。")
-        b_ref.clicked.connect(self.refresh_tree)
+        b_ref.clicked.connect(self._refresh_all)
         crow2.addWidget(b_ref)
         sec_make.add_layout(crow2)
 
@@ -8640,6 +8727,11 @@ class ToonOutlineUI(QtWidgets.QDialog):
         except Exception:
             pass        # ウィンドウを閉じたあと
 
+    def _refresh_all(self):
+        """「再取得」: 素通しの要不要（元の法線の編集・ハードエッジ）も決め直してから一覧を作り直す（v0.1.68）。"""
+        _TRIM_DONE.clear()
+        self.refresh_tree()
+
     def _repair_lost_history(self):
         """v0.1.64: ヒストリーが消えて元のメッシュに付いてこなくなった線を直す（全部で Undo 1 回）。"""
         fixed, failed = repair_lines_with_lost_history(self._all_lines())
@@ -9825,6 +9917,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 _link_source(dup, (cmds.ls(obj, long=True) or [obj])[0])   # v0.1.64: ヒストリーを消しても元が分かるように
                 if not cmds.attributeQuery(FRES_TAG, node=dup, exists=True):
                     cmds.addAttr(dup, ln=FRES_TAG, at="bool", dv=True)
+                _trim_line_nodes(dup)       # v0.1.68: 要らない毎フレームの計算を素通しに
 
                 dup = cmds.parent(dup, grp)[0]
                 ctrl = _ensure_line_anim(dup, thick)   # 太さ→しきい値、追従。曲率ジョブは張らない
@@ -9924,6 +10017,7 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 _link_source(dup, (cmds.ls(obj, long=True) or [obj])[0])   # v0.1.64: ヒストリーを消しても元が分かるように
                 if not cmds.attributeQuery(SCRN_TAG, node=dup, exists=True):
                     cmds.addAttr(dup, ln=SCRN_TAG, at="bool", dv=True)
+                _trim_line_nodes(dup)       # v0.1.68: 要らない毎フレームの計算を素通しに
                 _ensure_line_render_attrs(dup)   # v0.1.46: 見え方属性（レイヤー別上書き用）
 
                 dup = cmds.parent(dup, grp)[0]
@@ -11683,6 +11777,7 @@ def show_line_options(lines, owner=None):
 # ---- シーンを開き直したら隠れ線の紐づけを読み直す（ツールのウィンドウが閉じていても） ----
 def _on_scene_changed():
     _clear_line_caches()
+    _TRIM_DONE.clear()
     try:
         _hidden_refresh_cache()
         _og_override_sync()
@@ -13074,6 +13169,7 @@ def show():
         wins.insert(0, _toon_win)
     _close_and_delete(wins)
     _guard_edge_curve_eval()
+    _TRIM_DONE.clear()          # v0.1.68: 開くたびに素通しの要不要を決め直す
     _toon_win = ToonOutlineUI()
     _toon_win.show()
     _ensure_scene_jobs()   # v0.1.46: シーンを開き直したら隠れ線の紐づけを読み直す
