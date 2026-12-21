@@ -236,6 +236,10 @@ FOLLOW_MARK = "ogFollowMatrix"
 # v0.1.64: ヒストリーを消しても残る、線の元の手がかり（線の transform に置く）
 SRC_LINK  = "ogSourceMesh"             # 元メッシュの transform.message → 線（message）
 SRC_EDGES = "ogSourceEdges"            # エッジ線・クリース線の元のエッジ番号（空白区切りの文字列）
+ROOT_SMOOTH_FULL = "toonLineSmoothFull"  # v0.1.69: 線のスムースメッシュプレビューを元と同じ段数で（既定 OFF＝最大 1 段）
+SMOOTH_CAP_MARK = "ogSmoothCap"          # 線の段数を抑える clamp・全体の上限の condition に付ける目印（bool）
+SMOOTH_DRV_LINK = "ogSmoothMaxNode"      # ROOT ← 全体の上限の condition（message）
+LINE_SMOOTH_CAP = 1                      # 軽いときの線の段数の上限
 TUBE_SIGN_LINK = "ogTubeSign"          # エッジ線 → チューブの面の向き（外向き +1 / 内向き -1）の condition（message）
 ROOT_HIDDEN_ON = "toonHiddenOn"        # シーン全体で隠れ線を描くか（ROOT の属性、既定 ON）
 HIDDEN_DEPTH_TOL = 0.002               # 隠れ線の前後判定に使う相対深度の許容差
@@ -365,7 +369,7 @@ WINDOW_OBJ  = "OG_Toonline_ManagerWin"  # ウィンドウ識別名（重複起�
 # ---- バージョン ----
 # v0.1.59: OG_Tools 共通のリリースのしかた（tool-release）に合わせた。版はこの __version__ だけで決める
 # （インストーラーの一覧・README の 1 行目・CHANGELOG.md の節・make_release.py が読む）。
-__version__ = "0.1.68"
+__version__ = "0.1.69"
 
 _TOOL          = "OG_TOONLINE"            # 表示名（シェルフのボタン・インストールの画面の題）
 _PACKAGE       = "OG_Toonline_Manager"   # このパッケージの名前（import 名。install_OG_Toonline_Manager.py の PKG と同じ）
@@ -3913,22 +3917,114 @@ def _ensure_line_anim(line, default_thick=0.05):
     return ctrl
 
 
-def _ensure_smooth_link(line):
-    """元 shape のスムースメッシュプレビュー（サブディビ表示）をライン shape へ接続。
-    元で 3 キー等のサブディビ表示を切り替えるとラインも追従する。"""
-    src = _line_src_shape(line)
-    osh = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True) or []
-    if not src or not osh:
-        return
-    osh = osh[0]
-    for at in ("displaySmoothMesh", "smoothLevel"):
+def _line_smooth_full():
+    """線のスムースメッシュプレビューを元と同じ段数にするか（ROOT の属性・既定 OFF＝最大 1 段で軽い）。"""
+    if cmds.objExists(ROOT) and _attr_exists(ROOT, ROOT_SMOOTH_FULL):
         try:
-            if (cmds.attributeQuery(at, node=src, exists=True)
-                    and cmds.attributeQuery(at, node=osh, exists=True)
-                    and not cmds.isConnected(src + "." + at, osh + "." + at)):
-                cmds.connectAttr(src + "." + at, osh + "." + at, f=True)
+            return bool(cmds.getAttr(ROOT + "." + ROOT_SMOOTH_FULL))
         except Exception:
             pass
+    return False
+
+
+def _smooth_driver():
+    """全体の上限を出す condition（ROOT.toonLineSmoothFull が ON なら 99、OFF なら LINE_SMOOTH_CAP）。無ければ作る。"""
+    root = _ensure_root()
+    if not _attr_exists(root, ROOT_SMOOTH_FULL):
+        cmds.addAttr(root, ln=ROOT_SMOOTH_FULL, at="bool", dv=False)
+    if not _attr_exists(root, SMOOTH_DRV_LINK):
+        cmds.addAttr(root, ln=SMOOTH_DRV_LINK, at="message")
+    c = cmds.listConnections(root + "." + SMOOTH_DRV_LINK, s=True, d=False) or []
+    if c:
+        return c[0]
+    cn = cmds.createNode("condition", name=_unique_name("OG_lineSmoothMax"))
+    cmds.addAttr(cn, ln=SMOOTH_CAP_MARK, at="bool", dv=True)
+    cmds.setAttr(cn + ".operation", 0)          # ==
+    cmds.setAttr(cn + ".secondTerm", 1)
+    cmds.setAttr(cn + ".colorIfTrueR", 99)
+    cmds.setAttr(cn + ".colorIfFalseR", LINE_SMOOTH_CAP)
+    cmds.connectAttr(root + "." + ROOT_SMOOTH_FULL, cn + ".firstTerm", f=True)
+    cmds.connectAttr(cn + ".message", root + "." + SMOOTH_DRV_LINK, f=True)
+    return cn
+
+
+def _smooth_cap_node(line):
+    """線の段数を抑える clamp（無ければ None）。"""
+    osh = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True) or []
+    if not osh:
+        return None
+    for n in cmds.listConnections(osh[0] + ".smoothLevel", s=True, d=False, type="clamp") or []:
+        if _attr_exists(n, SMOOTH_CAP_MARK):
+            return n
+    return None
+
+
+def _ensure_smooth_link(line):
+    """元 shape のスムースメッシュプレビュー（サブディビ表示）をライン shape へ接続。
+    元で 3 キー等のサブディビ表示を切り替えるとラインも追従する。
+    v0.1.69: 段数は「元の段数」と「全体の上限」（_smooth_driver: 既定 1・『線を元と同じなめらかさで表示』で
+    制限なし）の小さい方（clamp）。元が 2 段のとき線も 2 段で描くと、元を変形させたときの再生が重かった
+    （利用者のシーンで 1 フレーム 1.5 秒 → 1 段で 0.78 秒。重さは段数で決まり、つなぐか値で入れるかは関係ない）。
+    リファレンスの線には触らない。"""
+    src = _line_src_shape(line)
+    osh = cmds.listRelatives(line, shapes=True, type="mesh", ni=True, f=True) or []
+    if not src or not osh or src == osh[0] or cmds.nodeType(src) != "mesh":
+        return
+    osh = osh[0]
+    try:
+        if (cmds.attributeQuery("displaySmoothMesh", node=src, exists=True)
+                and not cmds.isConnected(src + ".displaySmoothMesh", osh + ".displaySmoothMesh")):
+            cmds.connectAttr(src + ".displaySmoothMesh", osh + ".displaySmoothMesh", f=True)
+    except Exception:
+        pass
+    if _is_foreign(line):
+        return
+    try:
+        cl = _smooth_cap_node(line)
+        if cl is None:
+            cl = cmds.createNode("clamp", name=_unique_name(_base(line) + "_OG_smoothCap"))
+            cmds.addAttr(cl, ln=SMOOTH_CAP_MARK, at="bool", dv=True)
+            cmds.setAttr(cl + ".minR", 0)
+        _connect(src + ".smoothLevel", cl + ".inputR")
+        _connect(_smooth_driver() + ".outColorR", cl + ".maxR")
+        _connect(cl + ".outputR", osh + ".smoothLevel")
+    except Exception:
+        pass
+
+
+def ensure_smooth_caps(lines):
+    """v0.1.69: 前の版の線（元の段数を直接つないでいる）に段数の上限を入れる（ツリー更新から。全部で Undo 1 回）。"""
+    todo = []
+    for ln in lines:
+        try:
+            if _is_foreign(ln) or _attr_exists(ln, EDGE_TAG) or _smooth_cap_node(ln):
+                continue
+            src = _line_src_shape(ln)
+            sh = _mesh_shape_of(ln)
+            if src and sh and src != sh and cmds.nodeType(src) == "mesh":
+                todo.append(ln)
+        except Exception:
+            pass
+    if not todo:
+        return 0
+    cmds.undoInfo(openChunk=True)
+    try:
+        for ln in todo:
+            _ensure_smooth_link(ln)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return len(todo)
+
+
+def set_line_smooth_full(on):
+    """線を元と同じなめらかさ（段数）で表示するか（シーンに保存。Undo 1 回）。"""
+    cmds.undoInfo(openChunk=True)
+    try:
+        drv = _smooth_driver()
+        cmds.setAttr(ROOT + "." + ROOT_SMOOTH_FULL, bool(on))
+        return drv
+    finally:
+        cmds.undoInfo(closeChunk=True)
 
 
 def _source_mesh_transforms():
@@ -4870,7 +4966,9 @@ def _build_tube_sign(line, curve, tess):
         cmds.connectAttr(npc + ".result.position", pm + ".input3D[1]", f=True)
         vp = mk("vectorProduct", "_OG_signDot")
         cmds.setAttr(vp + ".operation", 1)
-        cmds.setAttr(vp + ".normalizeOutput", 1)
+        # 正規化しない（作った直後などで長さ 0 のとき「zero-length output vector」のエラーが出るため。
+        # 法線は長さ 1、面の点と中心線の距離は線の太さなので、足し合わせの重みはほぼ同じ）
+        cmds.setAttr(vp + ".normalizeOutput", 0)
         cmds.connectAttr(ps + ".normalizedNormal", vp + ".input1", f=True)
         cmds.connectAttr(pm + ".output3D", vp + ".input2", f=True)
         cmds.connectAttr(vp + ".outputX", total + ".input1D[%d]" % k, f=True)
@@ -4905,23 +5003,32 @@ def fix_tube_profiles(lines):
     （断面の円の向きを中心線につなぎ、面の向きの符号を太さに掛ける。生成時に入れた法線の反転（polyNormal）は
     止める）。直した本数を返す（全部で Undo 1 回。ツリー更新から呼ぶ）。"""
     todo = []
+    norm_fix = []
     for ln in lines:
         try:
             if not _attr_exists(ln, EDGE_TAG) or _is_foreign(ln) or _ukey(ln) in _PROFILE_SKIP:
                 continue
             sn = _tube_sign_nodes(ln)
             if sn and not any(cmds.nodeType(n) == "closestPointOnMesh" for n in sn):
+                # v0.1.69: v0.1.66〜0.1.68 の測り方は内積を正規化していて、エラーが出ることがあった
+                norm_fix += [n for n in sn if cmds.nodeType(n) == "vectorProduct"
+                             and cmds.getAttr(n + ".normalizeOutput")]
                 continue        # もう直してある（v0.1.65 の重い測り方なら、下で軽い方に入れ替える）
             if _history_lost(ln):
                 continue        # ヒストリーが消えた線（直せなかった物）は触らない
             todo.append((cmds.ls(ln, long=True) or [ln])[0])
         except Exception:
             pass
-    if not todo:
+    if not todo and not norm_fix:
         return 0
     n = 0
     cmds.undoInfo(openChunk=True)
     try:
+        for vp in norm_fix:
+            try:
+                cmds.setAttr(vp + ".normalizeOutput", 0)
+            except Exception:
+                pass
         for ln in todo:
             try:
                 crv = _axis_curve_shape(ln)
@@ -7595,6 +7702,18 @@ class ToonOutlineUI(QtWidgets.QDialog):
         ix_row.addWidget(self.spn_intersect_thr)
         sec_feel.add_layout(ix_row)
 
+        # v0.1.69: 線のなめらかさ（スムースメッシュプレビューの段数）。既定は軽い（最大 1 段）。シーンに保存
+        self.chk_line_smooth = QtWidgets.QCheckBox("線を元と同じなめらかさで表示（重い）")
+        self.chk_line_smooth.setChecked(_line_smooth_full())
+        self.chk_line_smooth.setToolTip(
+            "スムースメッシュプレビュー（3 キー）で 2 段以上にしているメッシュの線を、\n"
+            "元と同じ細かさで表示します。\n"
+            "OFF（既定）: 線は 1 段で表示。輪郭がわずかに粗くなるが、変形・再生がずっと軽い。\n"
+            "ON: 輪郭が元の表示どおりになる。プレイブラストの前に ON にする使い方。\n"
+            "シーンに保存されます。")
+        self.chk_line_smooth.toggled.connect(self._on_toggle_line_smooth)
+        sec_feel.add_widget(self.chk_line_smooth)
+
         # v0.1.46: 隠れ線は「紐づけた物の裏」だけに出る。紐づけ・破線/色はライン詳細設定で。
         # ここはシーン全体の ON/OFF だけ（シーンに保存。プレイブラストにも効く）。
         self.chk_hidden_dash = QtWidgets.QCheckBox("隠れ線を透かして描く（紐づけた物の裏）")
@@ -8333,6 +8452,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
             try: cmds.undoInfo(closeChunk=True)
             except Exception: pass
 
+    def _on_toggle_line_smooth(self, state):
+        """v0.1.69: 線を元と同じなめらかさ（スムースメッシュプレビューの段数）で表示するか。"""
+        set_line_smooth_full(bool(state))
+
     def _on_toggle_hidden_dash(self, state):
         """v0.1.46: シーン全体で隠れ線（紐づけた物の裏に回った線）を描くか。
         どの物の裏で透かすかは、ライン一覧の右クリック →『ライン詳細設定』で紐づける。"""
@@ -8758,6 +8881,10 @@ class ToonOutlineUI(QtWidgets.QDialog):
             self._repair_lost_history()
         except Exception:
             pass
+        try:
+            ensure_smooth_caps(self._all_lines())   # v0.1.69: 前の版の線の段数に上限を入れる
+        except Exception:
+            pass
         # v0.1.46: 既存 SCRN ラインを現行シェーダ＋見え方属性へ揃え、隠れ線の紐づけを読み直す
         try:
             _prepare_scrn_lines()
@@ -8816,6 +8943,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
             self.chk_hidden_dash.blockSignals(True)
             self.chk_hidden_dash.setChecked(_hidden_scene_on())
             self.chk_hidden_dash.blockSignals(False)
+            self.chk_line_smooth.blockSignals(True)
+            self.chk_line_smooth.setChecked(_line_smooth_full())
+            self.chk_line_smooth.blockSignals(False)
             _og_override_sync()
         except Exception:
             pass
@@ -10773,6 +10903,9 @@ class ToonOutlineUI(QtWidgets.QDialog):
                 victims.add(fn_)
             for sn_ in _tube_sign_nodes(line):  # v0.1.64: チューブの面の向きを測るノード
                 victims.add(sn_)
+            cap = _smooth_cap_node(line)        # v0.1.69: 線の段数の上限
+            if cap:
+                victims.add(cap)
             # 重なりマスク本体（別ホルダー）と膨らみ乗算ノードもラインと一緒に削除する
             m = _mask_of(line)
             if m:
@@ -12649,6 +12782,17 @@ def _on_hidden_dirty():
         _hidden_refresh_cache()
         if _og_override_needed() != (_edge_override is not None):
             _og_override_sync()
+    except Exception:
+        pass
+    # v0.1.69: シーンに保存する設定のチェックを、Undo/Redo のあとの値に合わせる
+    try:
+        for w in _find_tool_windows((WINDOW_OBJ,)):
+            for name, fn in (("chk_line_smooth", _line_smooth_full), ("chk_hidden_dash", _hidden_scene_on)):
+                c = getattr(w, name, None)
+                if c is not None and c.isChecked() != fn():
+                    c.blockSignals(True)
+                    c.setChecked(fn())
+                    c.blockSignals(False)
     except Exception:
         pass
 
